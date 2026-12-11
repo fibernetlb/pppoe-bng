@@ -1,0 +1,13 @@
+*.iso
+*.squashfs
+*.pem
+*.key
+*token*
+/rootfs/
+/initramfs/
+/debs/
+/tools/
+/release-output/
+/backups/
+*.log
+__pycache__/

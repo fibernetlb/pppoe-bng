@@ -1,0 +1,67 @@
+PPPoE Server BNG clone installer
+===============================
+
+This is a private clone of the BNG configuration and installed software.
+It contains dashboard credentials, RADIUS secrets and local account data.
+Keep this ISO private. The GitHub release kit contains software only.
+
+Boot
+----
+Use the ISO as CIMC virtual CD/DVD, or write it to USB in raw/DD mode.
+Both legacy BIOS and UEFI boot are included. Secure Boot must be disabled
+for this unsigned custom recovery media.
+
+Select "BNG clone installer (local console)" for keyboard and monitor,
+or the serial-console entry for a serial management console.
+
+Install
+-------
+1. Boot the target server from this ISO.
+2. Choose Install, select a whole unused disk of at least 32 GiB, and map
+   the saved Ethernet names to the physical ports listed by MAC address.
+3. Type the exact ERASE confirmation shown on screen.
+4. The selected disk is erased, the clone is copied and both BIOS/UEFI
+   bootloaders are installed. The original running kernel is pinned.
+5. Remove the ISO/USB and reboot.
+
+Saved management addresses, VLANs, PPPoE servers, pools, RADIUS settings,
+shaping policies and dashboard appearance are restored. Do not run both
+the original and its clone on the same network with duplicate addresses.
+Personal home directories, old logs, live sessions/jobs and historical
+deployment backups are omitted. Old deployment-specific rollback wrappers
+are omitted; future software updates create their own rollback backups.
+Hardware-specific tuning remains saved and should be reviewed when the
+target has a different CPU count or NIC topology.
+
+Verification
+------------
+The Verify entry checks critical snapshot files and powers off without
+formatting disks. Before destructive installation the complete cloned
+filesystem checksum is verified. Disk and network selection remain manual.
+A live file-level snapshot is not a block-for-block image.
+
+GitHub updates
+--------------
+Proposed software repository: fibernetlb/pppoe-bng
+This repository still needs to be created/connected and its first signed
+release published. The ISO is usable offline without that repository.
+
+Read-only release check:
+  sudo bng-update check
+
+Apply a signed dashboard release, with an explicit confirmation prompt:
+  sudo bng-update apply
+
+An Accel-PPP binary update additionally requires:
+  sudo bng-update apply --allow-session-reconnects
+This reconnects subscribers when PPPoE services restart.
+
+Rollback an applied software release:
+  sudo bng-update rollback --tag RELEASE_TAG
+
+For private repositories, put a read-only GitHub Contents token into
+/etc/bng-release/github-token with root ownership and mode 0600.
+The updater checks its embedded Ed25519 public key and SHA256 hashes.
+Configuration, RADIUS secrets, pools, rates and firewall settings are not
+valid software-update payload paths. No automatic update timer is enabled.
+The release signing private key is kept separately from this ISO.
