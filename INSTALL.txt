@@ -42,9 +42,9 @@ A live file-level snapshot is not a block-for-block image.
 
 GitHub updates
 --------------
-Proposed software repository: fibernetlb/pppoe-bng
-This repository still needs to be created/connected and its first signed
-release published. The ISO is usable offline without that repository.
+Public software repository: https://github.com/fibernetlb/pppoe-bng
+The refreshed ISO includes Updates in the dashboard sidebar. Check and install
+signed releases there without a token or manual setup. The ISO also works offline.
 
 Read-only release check:
   sudo bng-update check
@@ -59,8 +59,7 @@ This reconnects subscribers when PPPoE services restart.
 Rollback an applied software release:
   sudo bng-update rollback --tag RELEASE_TAG
 
-For private repositories, put a read-only GitHub Contents token into
-/etc/bng-release/github-token with root ownership and mode 0600.
+Public release downloads do not require a GitHub token.
 The updater checks its embedded Ed25519 public key and SHA256 hashes.
 Configuration, RADIUS secrets, pools, rates and firewall settings are not
 valid software-update payload paths. No automatic update timer is enabled.

@@ -1,52 +1,27 @@
 # PPPoE Server BNG releases
 
-Private software-update repository for the cloned PPPoE/BNG installation.
+Public signed software releases for the PPPoE/BNG dashboard. No GitHub token is required for downloads.
 
-The private installation ISO is delivered separately. Do not upload the ISO,
-server configuration, RADIUS secrets, local account files, GitHub tokens or
-the Ed25519 signing private key to this repository.
+## Dashboard updates
 
-## Installed update client
+The refreshed installation ISO includes an **Updates** sidebar tab. Use **Check for updates**, then **Review & install** to install a newer signed release. The tab shows progress and history; guarded rollback is available after a software update creates a backup.
 
-The clone includes:
-- /usr/local/sbin/bng-update
-- /etc/bng-release/github.json pointing to fibernetlb/pppoe-bng
-- an Ed25519 public key for verifying release manifests
+Current release: `v2026.12.11.1`, x86_64, kernel `6.8.0-149-generic`.
 
-Check a release with sudo bng-update check. Apply it with sudo bng-update apply.
-The apply command shows its file/service plan and requires a typed confirmation.
-Dashboard-only releases restart the dashboard. Accel-PPP binary releases require
---allow-session-reconnects, and their restart plan reconnects subscribers.
-Configuration, pools, RADIUS policies, quotas and firewall rules are not payload
-targets. There is no automatic update timer.
+The update worker verifies the Ed25519 signature, SHA256 hashes, kernel ABI and software-file allowlist. Configuration, subscriber rates, quotas, pools, firewall rules and credentials are not update payload targets. Dashboard software updates restart the dashboard and configuration agent. Accel-PPP binary updates require separate explicit acknowledgement because they reconnect subscribers.
 
-For this private repository, the installed machine needs a GitHub token with
-Contents: read access. Store it in /etc/bng-release/github-token owned by root
-with mode 0600, or provide GITHUB_TOKEN in the command environment. Do not
-paste tokens into issues, release notes or commit files.
+There is no unattended automatic installation timer.
 
-## Building a release on the BNG build machine
+## Command line
 
-python3 build-release.py --tag vYYYY.MM.DD   --source /   --key /private/path/release-signing-key.pem   --out /private/path/release-output
+The refreshed ISO also includes `sudo bng-update check`, `sudo bng-update apply`, and `sudo bng-update rollback --tag RELEASE_TAG`.
 
-The default payload is the installed dashboard executable. Use --include-accel
-only for a separately tested Accel-PPP binary update.
+## Private installation media
 
-Upload these three files to the matching published GitHub release:
-- bng-manifest.json
-- bng-manifest.sig
-- bng-software.tar.gz
+The clone ISO is delivered separately and must stay private because it contains the saved server configuration and credentials. Never upload the ISO, RADIUS secrets, local account files, GitHub tokens or Ed25519 signing private key to this repository.
 
-The updater validates the signature, kernel ABI, file allowlist and SHA256
-digests. A failed service-health check restores the previous executable.
-bng-update rollback --tag VERSION restores an unchanged update from its backup.
+## Release assets
 
-The original release signing key is retained separately on the source server.
-Back it up privately before decommissioning that machine. A public key alone
-cannot sign future updates.
+Each software release includes `bng-manifest.json`, `bng-manifest.sig`, and `bng-software.tar.gz`. The signing key stays private on the build server; only its public verification key is in the ISO.
 
-## Installation
-
-See INSTALL.txt for offline clone installation, NIC mapping and duplicate-IP
-precautions. The repository is now created; the older printed ISO guide may
-still call it a proposed repository.
+The original v2026.12.11 ISO predates the dashboard update worker. Use the refreshed ISO for the integrated Updates tab.
