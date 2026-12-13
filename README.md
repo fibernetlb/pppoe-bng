@@ -6,9 +6,9 @@ Public signed software releases for the PPPoE/BNG dashboard. No GitHub token is 
 
 The refreshed installation ISO includes an **Updates** sidebar tab. Use **Check for updates**, then **Review & install** to install a newer signed release. The tab shows progress and history; guarded rollback is available after a software update creates a backup.
 
-Current release: [v2026.12.13.5](https://github.com/fibernetlb/pppoe-bng/releases/tag/v2026.12.13.5), x86_64, kernel `6.8.0-149-generic`.
+Current release: [v2026.12.13.6](https://github.com/fibernetlb/pppoe-bng/releases/tag/v2026.12.13.6), x86_64, kernel `6.8.0-149-generic`.
 
-This release prevents obsolete local ranges in positively stopped, boot-disabled clone profiles from blocking remote-pool publication. See [REMOTE-POOLS.md](REMOTE-POOLS.md). It retains [management-interface PPPoE support](PPPOE-MANAGEMENT.md), the [module-loader repair](PPPOE-LOADER.md), [NAS Configuration](NAS-CONFIGURATION.md) and the [VLAN editor repair](FIXES.md).
+This release adds a Normal / MikroTik Dashboard sidebar selector with a saved local appearance choice. See [DASHBOARD-MODES.md](DASHBOARD-MODES.md). It retains [remote-pool fixes](REMOTE-POOLS.md), [management-interface PPPoE support](PPPOE-MANAGEMENT.md), the [module-loader repair](PPPOE-LOADER.md), [NAS Configuration](NAS-CONFIGURATION.md) and the [VLAN editor repair](FIXES.md).
 
 Fixes are distributed as immutable, versioned GitHub releases. Each compatible BNG can review and install the update independently. Publishing a release does not automatically update any server.
 

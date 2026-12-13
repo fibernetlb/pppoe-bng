@@ -1,0 +1,325 @@
+--- /dev/null
++++ b/dashboard_modes.ts
+@@ -0,0 +1,100 @@
++type DashboardMode='normal'|'mikrotik';
++type MikroTikLink={key:string;label:string;sub?:string};
++const dashboardModeKey='bng-dashboard-mode-v1';
++const dashboardModeButton=byId('dashboard-mode-button') as HTMLButtonElement;
++const dashboardModeMenu=byId('dashboard-mode-menu');
++const normalNavigation=byId('normal-navigation');
++const mikrotikNavigation=byId('mikrotik-navigation');
++const dashboardModeMedia=window.matchMedia('(min-width:901px)');
++const mikrotikLinks:{node:HTMLButtonElement;route:MikroTikLink;group?:HTMLDetailsElement}[]=[];
++let dashboardMode:DashboardMode='normal';
++function dashboardSidebarPinned(){return document.body.dataset.dashboardMode==='mikrotik'&&dashboardModeMedia.matches}
++function dashboardModeMenuClose(focus=false){dashboardModeMenu.hidden=true;dashboardModeButton.setAttribute('aria-expanded','false');if(focus)dashboardModeButton.focus()}
++function dashboardModeMenuOpen(){
++ dashboardModeMenu.hidden=false;dashboardModeButton.setAttribute('aria-expanded','true');
++ (dashboardModeMenu.querySelector('[aria-checked=true]') as HTMLButtonElement)?.focus();
++}
++function dashboardModeIcon(source:HTMLElement|null){
++ const icon=source?.querySelector('svg')?.cloneNode(true) as SVGElement|undefined;
++ if(icon){icon.classList.add('mikrotik-icon');return icon}
++ const fallback=document.createElement('span');fallback.className='mikrotik-icon mikrotik-icon-fallback';fallback.setAttribute('aria-hidden','true');fallback.textContent='◆';return fallback;
++}
++function mikrotikCurrentSub(key:string){
++ const prefix=key==='ip'?'ip-':key==='pppoe'?'pppoe-':'';
++ if(!prefix)return '';
++ const ids=key==='ip'?['addresses','pools','lists']:['servers','users'];
++ return ids.find(id=>byId(prefix+id+'-tab').getAttribute('aria-selected')==='true')||ids[0];
++}
++function updateMikrotikSelection(){
++ for(const link of mikrotikLinks){
++  const active=selectedDashboardTab===link.route.key&&(!link.route.sub||mikrotikCurrentSub(link.route.key)===link.route.sub);
++  if(active)link.node.setAttribute('aria-current','page');else link.node.removeAttribute('aria-current');
++ }
++ for(const group of mikrotikNavigation.querySelectorAll<HTMLDetailsElement>('details')){
++  const active=!!group.querySelector('[aria-current=page]');group.dataset.active=String(active);
++  if(active&&dashboardMode==='mikrotik')group.open=true;
++ }
++}
++function buildMikrotikNavigation(){
++ const used=new Set<string>();
++ const add=(target:HTMLElement,route:MikroTikLink,group?:HTMLDetailsElement)=>{
++  const original=document.getElementById(route.key+'-tab') as HTMLButtonElement|null;
++  if(!original||!normalNavigation.contains(original))return;
++  const button=document.createElement('button');button.type='button';button.className='mikrotik-link';button.dataset.route=route.key;button.dataset.sub=route.sub||'';button.disabled=original.disabled;button.setAttribute('aria-controls',original.getAttribute('aria-controls')||route.key+'-panel');
++  const label=document.createElement('span');label.textContent=route.label;button.append(dashboardModeIcon(original),label);
++  button.addEventListener('click',()=>{
++   showTab(route.key);
++   if(route.key==='ip'&&route.sub)showIPTab(route.sub);
++   if(route.key==='pppoe'&&route.sub)showPPPView(route.sub);
++   updateMikrotikSelection();consoleMain.focus({preventScroll:true});sidebarOpen(false);
++  });
++  target.append(button);mikrotikLinks.push({node:button,route,group});used.add(route.key);
++ };
++ const group=(label:string,entries:MikroTikLink[])=>{
++  const present=entries.filter(route=>normalNavigation.contains(document.getElementById(route.key+'-tab')));
++  if(!present.length)return;
++  const root=document.createElement('details');root.className='mikrotik-group';const summary=document.createElement('summary');
++  const name=document.createElement('span');name.textContent=label;const arrow=document.createElement('span');arrow.className='mikrotik-arrow';arrow.setAttribute('aria-hidden','true');arrow.textContent='›';
++  summary.append(dashboardModeIcon(document.getElementById(present[0].key+'-tab')),name,arrow);root.append(summary);
++  const items=document.createElement('div');items.className='mikrotik-group-items';items.setAttribute('role','group');items.setAttribute('aria-label',label);for(const route of present)add(items,route,root);root.append(items);mikrotikNavigation.append(root);
++ };
++ add(mikrotikNavigation,{key:'overview',label:'Overview'});
++ group('Interfaces',[{key:'ethernet',label:'Ethernet'},{key:'vlan_manager',label:'VLAN'}]);
++ group('PPP',[{key:'pppoe',label:'PPPoE Servers',sub:'servers'},{key:'pppoe',label:'PPP Users',sub:'users'},{key:'active_users',label:'Online Users'}]);
++ group('IP',[{key:'ip',label:'Addresses',sub:'addresses'},{key:'ip',label:'Pool',sub:'pools'},{key:'ip',label:'Address Lists',sub:'lists'},{key:'client_firewall',label:'Firewall'},{key:'routes',label:'Routes'}]);
++ add(mikrotikNavigation,{key:'wireos',label:'Routing'});
++ group('System',[{key:'tuning',label:'Server Tuning'},{key:'updates',label:'Updates'},{key:'access',label:'Access'},{key:'admin_networks',label:'Administrator Networks'},{key:'domain',label:'Domain'},{key:'notes',label:'Notes'}]);
++ group('Queues',[{key:'qos',label:'Unlimited Traffic'}]);
++ group('RADIUS',[{key:'nas',label:'NAS Configuration'},{key:'radius_attributes',label:'RADIUS Attributes'},{key:'qos_groups',label:'RADIUS Attributes Group'}]);
++ group('Tools',[{key:'torch',label:'Torch'},{key:'asn_refresh',label:'ASN Refresh'}]);
++ const rest=Array.from(normalNavigation.querySelectorAll<HTMLButtonElement>('button[role=tab]')).filter(button=>!used.has(button.id.replace(/-tab$/,''))).map(button=>({key:button.id.replace(/-tab$/,''),label:button.textContent?.trim()||button.id}));
++ group('More',rest);
++}
++function setDashboardMode(value:string,persist=true){
++ dashboardMode=value==='mikrotik'?'mikrotik':'normal';document.body.dataset.dashboardMode=dashboardMode;
++ normalNavigation.hidden=dashboardMode==='mikrotik';mikrotikNavigation.hidden=dashboardMode!=='mikrotik';
++ dashboardModeButton.querySelector('span')!.textContent=dashboardMode==='mikrotik'?'MikroTik Dashboard':'Normal Dashboard';
++ for(const button of dashboardModeMenu.querySelectorAll<HTMLButtonElement>('[data-mode]'))button.setAttribute('aria-checked',String(button.dataset.mode===dashboardMode));
++ if(persist)try{localStorage.setItem(dashboardModeKey,dashboardMode)}catch{}
++ updateMikrotikSelection();sidebarOpen(dashboardSidebarPinned());dashboardModeMenuClose();
++}
++dashboardModeButton.addEventListener('click',()=>dashboardModeMenu.hidden?dashboardModeMenuOpen():dashboardModeMenuClose(true));
++dashboardModeButton.addEventListener('keydown',event=>{if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();dashboardModeMenuOpen()}});
++for(const button of dashboardModeMenu.querySelectorAll<HTMLButtonElement>('[data-mode]')){
++ button.addEventListener('click',()=>{setDashboardMode(button.dataset.mode||'normal');dashboardModeButton.focus()});
++ button.addEventListener('keydown',event=>{
++  const buttons=Array.from(dashboardModeMenu.querySelectorAll<HTMLButtonElement>('[data-mode]'));const index=buttons.indexOf(button);
++  if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){event.preventDefault();buttons[event.key==='Home'?0:event.key==='End'?buttons.length-1:(index+(event.key==='ArrowDown'?1:buttons.length-1))%buttons.length].focus()}
++  if(event.key==='Escape'){event.preventDefault();event.stopPropagation();dashboardModeMenuClose(true)}
++ });
++}
++document.addEventListener('pointerdown',event=>{if(!byId('dashboard-mode-picker').contains(event.target as Node))dashboardModeMenuClose()});
++document.addEventListener('focusin',event=>{if(!byId('dashboard-mode-picker').contains(event.target as Node))dashboardModeMenuClose()});
++window.addEventListener('dashboard-tab-change',updateMikrotikSelection);
++for(const id of ['ip-addresses-tab','ip-pools-tab','ip-lists-tab','pppoe-servers-tab','pppoe-users-tab'])byId(id).addEventListener('click',updateMikrotikSelection);
++dashboardModeMedia.addEventListener('change',()=>sidebarOpen(dashboardSidebarPinned()));
++const dashboardModeHeaderObserver=new ResizeObserver(entries=>{const height=entries[0]?.target.getBoundingClientRect().height;if(height)document.body.style.setProperty('--dashboard-header-height',height+'px')});
++dashboardModeHeaderObserver.observe(document.querySelector('header')!);
++buildMikrotikNavigation();
++let savedDashboardMode='normal';try{savedDashboardMode=localStorage.getItem(dashboardModeKey)||'normal'}catch{}
++setDashboardMode(savedDashboardMode,false);
+--- a/settings.ts
++++ b/settings.ts
+@@ -15,7 +15,7 @@
+  if(name!=='nas'&&typeof pauseNASConfiguration==='function')pauseNASConfiguration();
+  if(name!=='updates'&&typeof pauseUpdates==='function')pauseUpdates();
+  if(name!=='torch')closeInterfaceTorch();
+- if(!sidebarKeys.includes(name))name='overview';selectedDashboardTab=name;if(name!=='active_users')closeSubscriberAction();if(name!=='radius_attributes'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();
++ if(!sidebarKeys.includes(name))name='overview';selectedDashboardTab=name;window.dispatchEvent(new Event('dashboard-tab-change'));if(name!=='active_users')closeSubscriberAction();if(name!=='radius_attributes'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();
+  try{localStorage.setItem('gateway-active-tab',name)}catch{}
+  for(const key of sidebarKeys){const active=key===name;byId(key+'-tab').setAttribute('aria-selected',String(active));byId(key+'-tab').setAttribute('tabindex',active?'0':'-1');byId(key+'-panel').hidden=!active}
+  byId('setup-panel').hidden=['nas','updates','overview','active_users','ethernet','vlan_manager','interfaces','pppoe','ip','routes','qos','tuning','radius_attributes','wireos','torch'].includes(name);
+--- a/sidebar.ts
++++ b/sidebar.ts
+@@ -1,7 +1,7 @@
+ // Navigation is transient so the full window remains available for tables.
+ const sidebar=byId('console-sidebar'),sidebarToggle=byId('sidebar-toggle'),sidebarEdge=byId('sidebar-edge'),consoleMain=document.querySelector('main')!;
+ let sidebarClose:ReturnType<typeof setTimeout>|undefined;
+-function sidebarOpen(open:boolean){clearTimeout(sidebarClose);document.body.classList.toggle('sidebar-open',open);sidebar.inert=!open;sidebarToggle.setAttribute('aria-expanded',String(open));sidebarToggle.setAttribute('aria-label',open?'Hide navigation':'Show navigation')}
++function sidebarOpen(open:boolean){clearTimeout(sidebarClose);if(typeof dashboardSidebarPinned==='function'&&dashboardSidebarPinned())open=true;document.body.classList.toggle('sidebar-open',open);sidebar.inert=!open;sidebarToggle.setAttribute('aria-expanded',String(open));sidebarToggle.setAttribute('aria-label',open?'Hide navigation':'Show navigation')}
+ function hideSidebarSoon(){clearTimeout(sidebarClose);sidebarClose=setTimeout(()=>{if(!sidebar.contains(document.activeElement))sidebarOpen(false)},180)}
+ sidebarToggle.addEventListener('click',()=>sidebarOpen(!document.body.classList.contains('sidebar-open')));
+ sidebarEdge.addEventListener('pointerenter',event=>{if(event.pointerType==='mouse')sidebarOpen(true)});
+@@ -9,6 +9,6 @@
+ sidebar.addEventListener('pointerleave',hideSidebarSoon);
+ sidebar.addEventListener('click',event=>{if((event.target as Element).closest('button[role=tab]')){consoleMain.focus({preventScroll:true});sidebarOpen(false)}});
+ document.addEventListener('pointerdown',event=>{const target=event.target as Node;if(!sidebar.contains(target)&&!sidebarToggle.contains(target)&&target!==sidebarEdge)sidebarOpen(false)});
+-document.addEventListener('keydown',event=>{if(event.key==='Escape'&&document.body.classList.contains('sidebar-open')){sidebarOpen(false);sidebarToggle.focus()}});
++document.addEventListener('keydown',event=>{if(event.key==='Escape'&&document.body.classList.contains('sidebar-open')&&!(typeof dashboardSidebarPinned==='function'&&dashboardSidebarPinned())){sidebarOpen(false);sidebarToggle.focus()}});
+ sidebar.addEventListener('focusout',event=>{if(event.relatedTarget&&!sidebar.contains(event.relatedTarget as Node)&&event.relatedTarget!==sidebarToggle)sidebarOpen(false)});
+ sidebarOpen(false);
+--- a/build-frontend.mjs
++++ b/build-frontend.mjs
+@@ -1,4 +1,4 @@
+ import {stripTypeScriptTypes} from 'node:module';
+ import {readFileSync,writeFileSync} from 'node:fs';
+-const source=['dashboard_visibility.ts','app.ts','overview_sessions.ts','subscriber_pagination.ts','navigation.ts','settings.ts','vlans.ts','interfaces.ts','pppoe.ts','ip_pool_usage.ts','ip.ts','ppp_defaults.ts','network_edit.ts','ppp_options.ts','subscriber_shapers.ts','shaper.ts','qos.ts','qos_traffic.ts','qos_table.ts','tuning_cpu_usage.ts','tuning_bursts.ts','tuning_bursts_batch.ts','tuning.ts','cpu_list.ts','tuning_processing.ts','tuning_sort.ts','resource_control.ts','radius_flow_controls.ts','radius_services.ts','destination_groups.ts','compact.ts','sidebar.ts','resources.ts','subscriber_actions.ts','subscriber_torch.ts','subscriber_ping.ts','ppp_bulk.ts','wireos.ts','updates.ts','nas.ts'].map(name=>readFileSync(new URL(name,import.meta.url),'utf8')).join('\n')+'\nstartTuningTableSorting();\nstartTuningBurstControls();\nstartDashboardVisibility();\n';
++const source=['dashboard_visibility.ts','app.ts','overview_sessions.ts','subscriber_pagination.ts','navigation.ts','settings.ts','vlans.ts','interfaces.ts','pppoe.ts','ip_pool_usage.ts','ip.ts','ppp_defaults.ts','network_edit.ts','ppp_options.ts','subscriber_shapers.ts','shaper.ts','qos.ts','qos_traffic.ts','qos_table.ts','tuning_cpu_usage.ts','tuning_bursts.ts','tuning_bursts_batch.ts','tuning.ts','cpu_list.ts','tuning_processing.ts','tuning_sort.ts','resource_control.ts','radius_flow_controls.ts','radius_services.ts','destination_groups.ts','compact.ts','sidebar.ts','resources.ts','subscriber_actions.ts','subscriber_torch.ts','subscriber_ping.ts','ppp_bulk.ts','wireos.ts','updates.ts','nas.ts','dashboard_modes.ts'].map(name=>readFileSync(new URL(name,import.meta.url),'utf8')).join('\n')+'\nstartTuningTableSorting();\nstartTuningBurstControls();\nstartDashboardVisibility();\n';
+ writeFileSync(new URL('web/app.js',import.meta.url),stripTypeScriptTypes(source,{mode:'strip'}));
+--- a/web/app.js
++++ b/web/app.js
+@@ -469,7 +469,7 @@
+  if(name!=='nas'&&typeof pauseNASConfiguration==='function')pauseNASConfiguration();
+  if(name!=='updates')pauseUpdates();
+  if(name!=='torch')closeInterfaceTorch();
+- if(!sidebarKeys.includes(name))name='overview';if(name!==selectedDashboardTab){dashboardTabEpoch++;dashboardTabController.abort(new DashboardPausedError());dashboardTabController=new AbortController()}selectedDashboardTab=name;stopNetworkPolling();stopRadiusPolling();if(dashboardCanCollect()){startNetworkPolling();startRadiusPolling()}if(name!=='asn_refresh'&&typeof pauseASNRefresh==='function')pauseASNRefresh();if(name!=='active_users'){closeSubscriberAction();stopSubscriberMetrics()}if(name!=='qos_groups'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();if(name!=='qos_groups'&&typeof pauseQOSGroups==='function')pauseQOSGroups();
++ if(!sidebarKeys.includes(name))name='overview';if(name!==selectedDashboardTab){dashboardTabEpoch++;dashboardTabController.abort(new DashboardPausedError());dashboardTabController=new AbortController()}selectedDashboardTab=name;window.dispatchEvent(new Event('dashboard-tab-change'));stopNetworkPolling();stopRadiusPolling();if(dashboardCanCollect()){startNetworkPolling();startRadiusPolling()}if(name!=='asn_refresh'&&typeof pauseASNRefresh==='function')pauseASNRefresh();if(name!=='active_users'){closeSubscriberAction();stopSubscriberMetrics()}if(name!=='qos_groups'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();if(name!=='qos_groups'&&typeof pauseQOSGroups==='function')pauseQOSGroups();
+  try{localStorage.setItem('gateway-active-tab',name)}catch{}
+  for(const key of sidebarKeys){const active=key===name;byId(key+'-tab').setAttribute('aria-selected',String(active));byId(key+'-tab').setAttribute('tabindex',active?'0':'-1');byId(key+'-panel').hidden=!active}
+  byId('setup-panel').hidden=name==='qos_groups'||(['nas','updates','overview','active_users','ethernet','vlan_manager','interfaces','pppoe','ip','routes','qos','tuning','radius_attributes','wireos','asn_refresh','torch'].includes(name)||name==='client_firewall');
+@@ -2007,7 +2007,7 @@
+ // Navigation is transient so the full window remains available for tables.
+ const sidebar=byId('console-sidebar'),sidebarToggle=byId('sidebar-toggle'),sidebarEdge=byId('sidebar-edge'),consoleMain=document.querySelector('main') ;
+ let sidebarClose                                        ;
+-function sidebarOpen(open        ){clearTimeout(sidebarClose);document.body.classList.toggle('sidebar-open',open);sidebar.inert=!open;sidebarToggle.setAttribute('aria-expanded',String(open));sidebarToggle.setAttribute('aria-label',open?'Hide navigation':'Show navigation')}
++function sidebarOpen(open        ){clearTimeout(sidebarClose);if(typeof dashboardSidebarPinned==='function'&&dashboardSidebarPinned())open=true;document.body.classList.toggle('sidebar-open',open);sidebar.inert=!open;sidebarToggle.setAttribute('aria-expanded',String(open));sidebarToggle.setAttribute('aria-label',open?'Hide navigation':'Show navigation')}
+ function hideSidebarSoon(){clearTimeout(sidebarClose);sidebarClose=setTimeout(()=>{if(!sidebar.contains(document.activeElement))sidebarOpen(false)},180)}
+ sidebarToggle.addEventListener('click',()=>sidebarOpen(!document.body.classList.contains('sidebar-open')));
+ sidebarEdge.addEventListener('pointerenter',event=>{if(event.pointerType==='mouse')sidebarOpen(true)});
+@@ -2015,7 +2015,7 @@
+ sidebar.addEventListener('pointerleave',hideSidebarSoon);
+ sidebar.addEventListener('click',event=>{if((event.target           ).closest('button[role=tab]')){consoleMain.focus({preventScroll:true});sidebarOpen(false)}});
+ document.addEventListener('pointerdown',event=>{const target=event.target        ;if(!sidebar.contains(target)&&!sidebarToggle.contains(target)&&target!==sidebarEdge)sidebarOpen(false)});
+-document.addEventListener('keydown',event=>{if(event.key==='Escape'&&document.body.classList.contains('sidebar-open')){sidebarOpen(false);sidebarToggle.focus()}});
++document.addEventListener('keydown',event=>{if(event.key==='Escape'&&document.body.classList.contains('sidebar-open')&&!(typeof dashboardSidebarPinned==='function'&&dashboardSidebarPinned())){sidebarOpen(false);sidebarToggle.focus()}});
+ sidebar.addEventListener('focusout',event=>{if(event.relatedTarget&&!sidebar.contains(event.relatedTarget        )&&event.relatedTarget!==sidebarToggle)sidebarOpen(false)});
+ sidebarOpen(false);
+ 
+@@ -2595,6 +2595,107 @@
+ });
+ nasControls();
+ 
++                                       
++                                                        
++const dashboardModeKey='bng-dashboard-mode-v1';
++const dashboardModeButton=byId('dashboard-mode-button')                     ;
++const dashboardModeMenu=byId('dashboard-mode-menu');
++const normalNavigation=byId('normal-navigation');
++const mikrotikNavigation=byId('mikrotik-navigation');
++const dashboardModeMedia=window.matchMedia('(min-width:901px)');
++const mikrotikLinks                                                                        =[];
++let dashboardMode              ='normal';
++function dashboardSidebarPinned(){return document.body.dataset.dashboardMode==='mikrotik'&&dashboardModeMedia.matches}
++function dashboardModeMenuClose(focus=false){dashboardModeMenu.hidden=true;dashboardModeButton.setAttribute('aria-expanded','false');if(focus)dashboardModeButton.focus()}
++function dashboardModeMenuOpen(){
++ dashboardModeMenu.hidden=false;dashboardModeButton.setAttribute('aria-expanded','true');
++ (dashboardModeMenu.querySelector('[aria-checked=true]')                     )?.focus();
++}
++function dashboardModeIcon(source                 ){
++ const icon=source?.querySelector('svg')?.cloneNode(true)                        ;
++ if(icon){icon.classList.add('mikrotik-icon');return icon}
++ const fallback=document.createElement('span');fallback.className='mikrotik-icon mikrotik-icon-fallback';fallback.setAttribute('aria-hidden','true');fallback.textContent='◆';return fallback;
++}
++function mikrotikCurrentSub(key       ){
++ const prefix=key==='ip'?'ip-':key==='pppoe'?'pppoe-':'';
++ if(!prefix)return '';
++ const ids=key==='ip'?['addresses','pools','lists']:['servers','users'];
++ return ids.find(id=>byId(prefix+id+'-tab').getAttribute('aria-selected')==='true')||ids[0];
++}
++function updateMikrotikSelection(){
++ for(const link of mikrotikLinks){
++  const active=selectedDashboardTab===link.route.key&&(!link.route.sub||mikrotikCurrentSub(link.route.key)===link.route.sub);
++  if(active)link.node.setAttribute('aria-current','page');else link.node.removeAttribute('aria-current');
++ }
++ for(const group of mikrotikNavigation.querySelectorAll                    ('details')){
++  const active=!!group.querySelector('[aria-current=page]');group.dataset.active=String(active);
++  if(active&&dashboardMode==='mikrotik')group.open=true;
++ }
++}
++function buildMikrotikNavigation(){
++ const used=new Set        ();
++ const add=(target            ,route             ,group                    )=>{
++  const original=document.getElementById(route.key+'-tab')                          ;
++  if(!original||!normalNavigation.contains(original))return;
++  const button=document.createElement('button');button.type='button';button.className='mikrotik-link';button.dataset.route=route.key;button.dataset.sub=route.sub||'';button.disabled=original.disabled;button.setAttribute('aria-controls',original.getAttribute('aria-controls')||route.key+'-panel');
++  const label=document.createElement('span');label.textContent=route.label;button.append(dashboardModeIcon(original),label);
++  button.addEventListener('click',()=>{
++   showTab(route.key);
++   if(route.key==='ip'&&route.sub)showIPTab(route.sub);
++   if(route.key==='pppoe'&&route.sub)showPPPView(route.sub);
++   updateMikrotikSelection();consoleMain.focus({preventScroll:true});sidebarOpen(false);
++  });
++  target.append(button);mikrotikLinks.push({node:button,route,group});used.add(route.key);
++ };
++ const group=(label       ,entries               )=>{
++  const present=entries.filter(route=>normalNavigation.contains(document.getElementById(route.key+'-tab')));
++  if(!present.length)return;
++  const root=document.createElement('details');root.className='mikrotik-group';const summary=document.createElement('summary');
++  const name=document.createElement('span');name.textContent=label;const arrow=document.createElement('span');arrow.className='mikrotik-arrow';arrow.setAttribute('aria-hidden','true');arrow.textContent='›';
++  summary.append(dashboardModeIcon(document.getElementById(present[0].key+'-tab')),name,arrow);root.append(summary);
++  const items=document.createElement('div');items.className='mikrotik-group-items';items.setAttribute('role','group');items.setAttribute('aria-label',label);for(const route of present)add(items,route,root);root.append(items);mikrotikNavigation.append(root);
++ };
++ add(mikrotikNavigation,{key:'overview',label:'Overview'});
++ group('Interfaces',[{key:'ethernet',label:'Ethernet'},{key:'vlan_manager',label:'VLAN'}]);
++ group('PPP',[{key:'pppoe',label:'PPPoE Servers',sub:'servers'},{key:'pppoe',label:'PPP Users',sub:'users'},{key:'active_users',label:'Online Users'}]);
++ group('IP',[{key:'ip',label:'Addresses',sub:'addresses'},{key:'ip',label:'Pool',sub:'pools'},{key:'ip',label:'Address Lists',sub:'lists'},{key:'client_firewall',label:'Firewall'},{key:'routes',label:'Routes'}]);
++ add(mikrotikNavigation,{key:'wireos',label:'Routing'});
++ group('System',[{key:'tuning',label:'Server Tuning'},{key:'updates',label:'Updates'},{key:'access',label:'Access'},{key:'admin_networks',label:'Administrator Networks'},{key:'domain',label:'Domain'},{key:'notes',label:'Notes'}]);
++ group('Queues',[{key:'qos',label:'Unlimited Traffic'}]);
++ group('RADIUS',[{key:'nas',label:'NAS Configuration'},{key:'radius_attributes',label:'RADIUS Attributes'},{key:'qos_groups',label:'RADIUS Attributes Group'}]);
++ group('Tools',[{key:'torch',label:'Torch'},{key:'asn_refresh',label:'ASN Refresh'}]);
++ const rest=Array.from(normalNavigation.querySelectorAll                   ('button[role=tab]')).filter(button=>!used.has(button.id.replace(/-tab$/,''))).map(button=>({key:button.id.replace(/-tab$/,''),label:button.textContent?.trim()||button.id}));
++ group('More',rest);
++}
++function setDashboardMode(value       ,persist=true){
++ dashboardMode=value==='mikrotik'?'mikrotik':'normal';document.body.dataset.dashboardMode=dashboardMode;
++ normalNavigation.hidden=dashboardMode==='mikrotik';mikrotikNavigation.hidden=dashboardMode!=='mikrotik';
++ dashboardModeButton.querySelector('span') .textContent=dashboardMode==='mikrotik'?'MikroTik Dashboard':'Normal Dashboard';
++ for(const button of dashboardModeMenu.querySelectorAll                   ('[data-mode]'))button.setAttribute('aria-checked',String(button.dataset.mode===dashboardMode));
++ if(persist)try{localStorage.setItem(dashboardModeKey,dashboardMode)}catch{}
++ updateMikrotikSelection();sidebarOpen(dashboardSidebarPinned());dashboardModeMenuClose();
++}
++dashboardModeButton.addEventListener('click',()=>dashboardModeMenu.hidden?dashboardModeMenuOpen():dashboardModeMenuClose(true));
++dashboardModeButton.addEventListener('keydown',event=>{if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();dashboardModeMenuOpen()}});
++for(const button of dashboardModeMenu.querySelectorAll                   ('[data-mode]')){
++ button.addEventListener('click',()=>{setDashboardMode(button.dataset.mode||'normal');dashboardModeButton.focus()});
++ button.addEventListener('keydown',event=>{
++  const buttons=Array.from(dashboardModeMenu.querySelectorAll                   ('[data-mode]'));const index=buttons.indexOf(button);
++  if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){event.preventDefault();buttons[event.key==='Home'?0:event.key==='End'?buttons.length-1:(index+(event.key==='ArrowDown'?1:buttons.length-1))%buttons.length].focus()}
++  if(event.key==='Escape'){event.preventDefault();event.stopPropagation();dashboardModeMenuClose(true)}
++ });
++}
++document.addEventListener('pointerdown',event=>{if(!byId('dashboard-mode-picker').contains(event.target        ))dashboardModeMenuClose()});
++document.addEventListener('focusin',event=>{if(!byId('dashboard-mode-picker').contains(event.target        ))dashboardModeMenuClose()});
++window.addEventListener('dashboard-tab-change',updateMikrotikSelection);
++for(const id of ['ip-addresses-tab','ip-pools-tab','ip-lists-tab','pppoe-servers-tab','pppoe-users-tab'])byId(id).addEventListener('click',updateMikrotikSelection);
++dashboardModeMedia.addEventListener('change',()=>sidebarOpen(dashboardSidebarPinned()));
++const dashboardModeHeaderObserver=new ResizeObserver(entries=>{const height=entries[0]?.target.getBoundingClientRect().height;if(height)document.body.style.setProperty('--dashboard-header-height',height+'px')});
++dashboardModeHeaderObserver.observe(document.querySelector('header') );
++buildMikrotikNavigation();
++let savedDashboardMode='normal';try{savedDashboardMode=localStorage.getItem(dashboardModeKey)||'normal'}catch{}
++setDashboardMode(savedDashboardMode,false);
++
+ startDashboardVisibility();
+ 
+ // Group catalog reads share the visible tab's existing request cancellation.
+--- a/web/style.css
++++ b/web/style.css
+@@ -794,3 +794,32 @@
+ 
+ /* NAS Configuration: compact identity-only editor. */
+ #nas-panel .nas-fields{display:grid;grid-template-columns:repeat(2,minmax(0,320px));gap:12px;margin:12px 0}#nas-panel label{display:flex;flex-direction:column;gap:5px;color:var(--fg)}#nas-panel input{width:100%;min-width:0}#nas-panel .nas-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}#nas-status{margin-top:10px}#nas-panel .nas-help{position:relative;display:inline-flex;justify-content:center;align-items:center;border:1px solid var(--line);border-radius:50%;width:20px;height:20px;font-weight:700;cursor:help}#nas-panel .nas-help [role=tooltip]{display:none;position:absolute;left:0;top:25px;width:min(360px,70vw);padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--fg);z-index:30;font-weight:400;box-shadow:0 4px 18px #0002}#nas-panel .nas-help:hover [role=tooltip],#nas-panel .nas-help:focus [role=tooltip]{display:block}@media(max-width:650px){#nas-panel .nas-fields{grid-template-columns:1fr}}
++
++/* Local appearance switch. Neither layout adds data requests or polling. */
++#dashboard-mode-picker{position:relative;flex:0 0 auto;margin:0 8px}
++#dashboard-mode-button{display:flex;align-items:center;gap:12px;min-height:30px;padding:5px 9px;font:500 12px system-ui,sans-serif;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:5px;white-space:nowrap}
++#dashboard-mode-menu{position:absolute;top:calc(100% + 5px);right:0;min-width:200px;z-index:90;padding:4px;border:1px solid #b9bec5;border-radius:5px;background:#fff;box-shadow:0 5px 16px #0003}
++#dashboard-mode-menu button{display:block;width:100%;text-align:left;padding:8px 10px;border:0;border-radius:2px;background:#fff;color:#202020;font-size:12px}
++#dashboard-mode-menu button[aria-checked=true]{background:#fff0e4;color:#873100;font-weight:600}
++#dashboard-mode-menu button:hover,#dashboard-mode-menu button:focus-visible{background:#e8eefb;outline:2px solid #4a55b8;outline-offset:-2px}
++#mikrotik-navigation .mikrotik-link,#mikrotik-navigation summary{display:flex;align-items:center;gap:5px;width:100%;min-height:24px;margin:0;padding:3px 5px;border:0;border-bottom:1px solid #d7d7d7;border-radius:0;background:linear-gradient(#f5f5f5,#eaeaea);color:#171717;text-align:left;font:400 12px/1.3 system-ui,sans-serif;white-space:nowrap;letter-spacing:0;box-shadow:none;cursor:pointer}
++#mikrotik-navigation .mikrotik-link:hover,#mikrotik-navigation summary:hover{background:#dce5f5}
++#mikrotik-navigation .mikrotik-link[aria-current=page]{background:#d5def0;box-shadow:inset 3px 0 #4c46bd;font-weight:600}
++#mikrotik-navigation .mikrotik-link:focus-visible,#mikrotik-navigation summary:focus-visible{outline:2px solid #4c46bd!important;outline-offset:-2px}
++#mikrotik-navigation .mikrotik-icon{width:14px;height:14px;min-width:14px;color:#526577;opacity:1}
++#mikrotik-navigation .mikrotik-icon-fallback{font-size:10px;text-align:center;color:#827d36}
++#mikrotik-navigation .mikrotik-group{margin:0;border:0;padding:0}
++#mikrotik-navigation summary{list-style:none}
++#mikrotik-navigation summary::-webkit-details-marker{display:none}
++#mikrotik-navigation summary .mikrotik-arrow{margin-left:auto;color:#737373;font-size:15px}
++#mikrotik-navigation details[open] summary .mikrotik-arrow{transform:rotate(90deg)}
++#mikrotik-navigation .mikrotik-group-items{padding:0 0 0 12px;background:#eee;border-bottom:1px solid #bfc2c6}
++#mikrotik-navigation .mikrotik-group-items .mikrotik-link{padding-left:5px;font-size:11px;white-space:normal;overflow-wrap:anywhere}
++body[data-dashboard-mode=mikrotik] #console-sidebar{background:#ededed!important;border-right:1px solid #9da3ac;box-shadow:none;padding:8px 4px 8px 18px!important}
++body[data-dashboard-mode=mikrotik] #console-sidebar:before{content:'PPPoE Server';position:absolute;left:0;top:0;bottom:0;width:15px;background:#5148ba;color:#ddd;writing-mode:vertical-rl;transform:rotate(180deg);text-align:left;padding-top:8px;font:11px system-ui,sans-serif}
++body[data-dashboard-mode=mikrotik] #console-sidebar .sidebar-heading,body[data-dashboard-mode=mikrotik] #console-sidebar .sidebar-footer{display:none}
++body[data-dashboard-mode=mikrotik] #console-sidebar .sidebar-nav{position:static;padding:0}
++body[data-dashboard-mode=mikrotik] #mikrotik-navigation summary{color:#171717;padding:3px 5px}
++@media(min-width:901px){body[data-dashboard-mode=mikrotik] #console-sidebar{position:fixed;top:var(--dashboard-header-height,56px);bottom:0;left:0;width:184px;overflow-y:auto;overflow-x:hidden;transform:none;visibility:visible;transition:none}body[data-dashboard-mode=mikrotik] .console-shell main{margin-left:184px;width:calc(100% - 184px)}body[data-dashboard-mode=mikrotik] #sidebar-toggle,body[data-dashboard-mode=mikrotik] #sidebar-edge{display:none}}
++@media(max-width:900px){body[data-dashboard-mode=mikrotik] #console-sidebar{width:210px;max-height:calc(100vh - var(--dashboard-header-height,56px));overflow-y:auto}#dashboard-mode-picker{margin:0 3px}#dashboard-mode-button{font-size:11px;gap:6px;padding:5px 6px}}
++@media(max-width:520px){header{flex-wrap:wrap;gap:6px!important}#dashboard-mode-picker{order:3;margin-left:auto}#dashboard-mode-menu{min-width:190px}body[data-dashboard-mode=mikrotik] #console-sidebar{position:fixed;top:var(--dashboard-header-height,80px);bottom:0}#mikrotik-navigation .mikrotik-link,#mikrotik-navigation summary{min-height:32px}}
+--- a/web/index.html
++++ b/web/index.html
+@@ -1,7 +1,7 @@
+ <!doctype html>
+ <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FIBER net lb · PPPoE Server</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+-<body><header><div class="header-brand"><button type="button" id="sidebar-toggle" aria-label="Show navigation" aria-controls="console-sidebar" aria-expanded="false"><span aria-hidden="true">☰</span></button><a href="/" class="brand">FIBER net lb<span>PPPoE Server</span></a></div><div class="header-telemetry"><div class="header-session-count" title="Connected PPPoE sessions"><span>Sessions</span><strong id="header-connected-sessions">—</strong></div></div><span class="badge" id="deployment-badge" role="status">Connecting</span></header>
+-<div class="console-shell"><div id="sidebar-edge" aria-hidden="true"></div><aside id="console-sidebar" inert class="sidebar" aria-label="Dashboard navigation"><div class="sidebar-nav"><div class="sidebar-heading"><span class="sidebar-monogram" aria-hidden="true">F</span><div>FIBER net lb<small>PPPoE Server</small></div></div><nav class="tabs" role="tablist" aria-orientation="vertical" aria-label="PPPoE Server"><button id="overview-tab" role="tab" aria-selected="true" aria-controls="overview-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>Overview</span></button><button id="active_users-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="active_users-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/></svg><span>Online Users</span></button><button id="ethernet-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="ethernet-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12v12l-4 5h-4l-4-5Z M9 3v5m3-5v5m3-5v5m-5 12v2m4-2v2"/></svg><span>Ethernet</span></button><button id="vlan_manager-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vlan_manager-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg><span>VLAN</span></button><button id="pppoe-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pppoe-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v4m8-4v4M6 7h12v4a6 6 0 0 1-12 0Zm6 10v4"/></svg><span>PPPoE</span></button><button id="ip-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="ip-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 10h4m-4 4h2m6-4h2m-2 4h2"/></svg><span>IP</span></button><button id="torch-tab" role="tab" aria-selected="false" aria-controls="torch-panel"><span>Torch</span></button><button type="button" id="wireos-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wireos-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M3 8h18m-4-4 4 4-4 4M21 16H3m4-4-4 4 4 4"/></svg><span>WireOS Routing</span></button><button id="routes-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="routes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3v12a4 4 0 0 0 4 4h10m-4-4 4 4-4 4M5 11h10a4 4 0 0 0 4-4V3"/></svg><span>Routes</span></button><button type="button" role="tab" id="client_firewall-tab" aria-controls="client_firewall-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7Z"/></svg><span>Firewall</span></button><button type="button" role="tab" id="qos-tab" aria-controls="qos-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 17 5-5 4 3 8-10m-5 0h5v5"/></svg><span>Unlimited Traffic</span></button><button id="nas-tab" role="tab" aria-controls="nas-panel" aria-selected="false" tabindex="-1">NAS Configuration</button><button id="radius_attributes-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="radius_attributes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>RADIUS Attributes</span></button><button id="qos_groups-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="qos_groups-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><rect x="3" y="10" width="18" height="4" rx="1"/><rect x="3" y="16" width="18" height="4" rx="1"/></svg><span>RADIUS Attributes Group</span></button><button type="button" role="tab" id="asn_refresh-tab" aria-controls="asn_refresh-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-2l2 3M4 16l2 3a7 7 0 0 0 12-2"/></svg><span>ASN Refresh</span></button><button type="button" role="tab" id="tuning-tab" aria-controls="tuning-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8v8m-4-4h8M9 3h6l1 3 3 1 2 5-2 5-3 1-1 3H9l-1-3-3-1-2-5 2-5 3-1Z"/></svg><span>Server Tuning</span></button><button type="button" id="updates-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="updates-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg><span>Updates</span></button><details id="sidebar-more" class="sidebar-more"><summary><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg><span>More</span></summary><div class="sidebar-more-items" role="group" aria-label="More pages"><button id="access-tab" role="tab" aria-label="Dashboard access" tabindex="-1" aria-selected="false" aria-controls="access-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg><span>Access</span></button><button id="admin_networks-tab" role="tab" aria-label="Administrator networks" tabindex="-1" aria-selected="false" aria-controls="admin_networks-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7Z m-4 9 3 3 5-6"/></svg><span>Admin IPs</span></button><button id="domain-tab" role="tab" aria-label="Dashboard domain" tabindex="-1" aria-selected="false" aria-controls="domain-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>Domain</span></button><button id="notes-tab" role="tab" aria-label="Maintenance notes" tabindex="-1" aria-selected="false" aria-controls="notes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H5v18h14V8Zm0 0v5h5M8 12h8m-8 4h5"/></svg><span>Notes</span></button></div></details></nav><div class="sidebar-footer"><span class="sidebar-server-icon" aria-hidden="true">▤</span><div>Gateway<small>111.1.1.20</small></div><span class="sidebar-footer-tag">NAS</span></div></div></aside><main tabindex="-1"><section class="panel" id="network-pending-banner" hidden><h2>Network confirmation pending</h2><p id="network-pending-message"></p><a id="network-alternative-url" target="_blank" rel="noopener">Open another management address</a><div class="setup-actions"><button type="button" id="network-keep">Keep change</button><button type="button" id="network-rollback">Roll back</button></div></section><p id="control-status" role="status"></p>
++<body><header><div class="header-brand"><button type="button" id="sidebar-toggle" aria-label="Show navigation" aria-controls="console-sidebar" aria-expanded="false"><span aria-hidden="true">☰</span></button><a href="/" class="brand">FIBER net lb<span>PPPoE Server</span></a></div><div id="dashboard-mode-picker"><button type="button" id="dashboard-mode-button" aria-haspopup="menu" aria-controls="dashboard-mode-menu" aria-expanded="false"><span>Normal Dashboard</span><span aria-hidden="true">▾</span></button><div id="dashboard-mode-menu" role="menu" aria-label="Dashboard style" hidden><button type="button" role="menuitemradio" aria-checked="true" data-mode="normal">Normal Dashboard</button><button type="button" role="menuitemradio" aria-checked="false" data-mode="mikrotik">MikroTik Dashboard</button></div></div><div class="header-telemetry"><div class="header-session-count" title="Connected PPPoE sessions"><span>Sessions</span><strong id="header-connected-sessions">—</strong></div></div><span class="badge" id="deployment-badge" role="status">Connecting</span></header>
++<div class="console-shell"><div id="sidebar-edge" aria-hidden="true"></div><aside id="console-sidebar" inert class="sidebar" aria-label="Dashboard navigation"><div class="sidebar-nav"><div class="sidebar-heading"><span class="sidebar-monogram" aria-hidden="true">F</span><div>FIBER net lb<small>PPPoE Server</small></div></div><nav id="mikrotik-navigation" aria-label="MikroTik-style navigation" hidden></nav><nav id="normal-navigation" class="tabs" role="tablist" aria-orientation="vertical" aria-label="PPPoE Server"><button id="overview-tab" role="tab" aria-selected="true" aria-controls="overview-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>Overview</span></button><button id="active_users-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="active_users-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/></svg><span>Online Users</span></button><button id="ethernet-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="ethernet-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12v12l-4 5h-4l-4-5Z M9 3v5m3-5v5m3-5v5m-5 12v2m4-2v2"/></svg><span>Ethernet</span></button><button id="vlan_manager-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vlan_manager-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg><span>VLAN</span></button><button id="pppoe-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pppoe-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v4m8-4v4M6 7h12v4a6 6 0 0 1-12 0Zm6 10v4"/></svg><span>PPPoE</span></button><button id="ip-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="ip-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 10h4m-4 4h2m6-4h2m-2 4h2"/></svg><span>IP</span></button><button id="torch-tab" role="tab" aria-selected="false" aria-controls="torch-panel"><span>Torch</span></button><button type="button" id="wireos-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wireos-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M3 8h18m-4-4 4 4-4 4M21 16H3m4-4-4 4 4 4"/></svg><span>WireOS Routing</span></button><button id="routes-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="routes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3v12a4 4 0 0 0 4 4h10m-4-4 4 4-4 4M5 11h10a4 4 0 0 0 4-4V3"/></svg><span>Routes</span></button><button type="button" role="tab" id="client_firewall-tab" aria-controls="client_firewall-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7Z"/></svg><span>Firewall</span></button><button type="button" role="tab" id="qos-tab" aria-controls="qos-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 17 5-5 4 3 8-10m-5 0h5v5"/></svg><span>Unlimited Traffic</span></button><button id="nas-tab" role="tab" aria-controls="nas-panel" aria-selected="false" tabindex="-1">NAS Configuration</button><button id="radius_attributes-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="radius_attributes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>RADIUS Attributes</span></button><button id="qos_groups-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="qos_groups-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><rect x="3" y="10" width="18" height="4" rx="1"/><rect x="3" y="16" width="18" height="4" rx="1"/></svg><span>RADIUS Attributes Group</span></button><button type="button" role="tab" id="asn_refresh-tab" aria-controls="asn_refresh-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-2l2 3M4 16l2 3a7 7 0 0 0 12-2"/></svg><span>ASN Refresh</span></button><button type="button" role="tab" id="tuning-tab" aria-controls="tuning-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8v8m-4-4h8M9 3h6l1 3 3 1 2 5-2 5-3 1-1 3H9l-1-3-3-1-2-5 2-5 3-1Z"/></svg><span>Server Tuning</span></button><button type="button" id="updates-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="updates-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg><span>Updates</span></button><details id="sidebar-more" class="sidebar-more"><summary><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg><span>More</span></summary><div class="sidebar-more-items" role="group" aria-label="More pages"><button id="access-tab" role="tab" aria-label="Dashboard access" tabindex="-1" aria-selected="false" aria-controls="access-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg><span>Access</span></button><button id="admin_networks-tab" role="tab" aria-label="Administrator networks" tabindex="-1" aria-selected="false" aria-controls="admin_networks-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7Z m-4 9 3 3 5-6"/></svg><span>Admin IPs</span></button><button id="domain-tab" role="tab" aria-label="Dashboard domain" tabindex="-1" aria-selected="false" aria-controls="domain-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>Domain</span></button><button id="notes-tab" role="tab" aria-label="Maintenance notes" tabindex="-1" aria-selected="false" aria-controls="notes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H5v18h14V8Zm0 0v5h5M8 12h8m-8 4h5"/></svg><span>Notes</span></button></div></details></nav><div class="sidebar-footer"><span class="sidebar-server-icon" aria-hidden="true">▤</span><div>Gateway<small>111.1.1.20</small></div><span class="sidebar-footer-tag">NAS</span></div></div></aside><main tabindex="-1"><section class="panel" id="network-pending-banner" hidden><h2>Network confirmation pending</h2><p id="network-pending-message"></p><a id="network-alternative-url" target="_blank" rel="noopener">Open another management address</a><div class="setup-actions"><button type="button" id="network-keep">Keep change</button><button type="button" id="network-rollback">Roll back</button></div></section><p id="control-status" role="status"></p>
+ <section id="active_users-panel" role="tabpanel" aria-labelledby="active_users-tab" hidden><div class="section-title"><h1>Online Users <span id="sessions" class="subscriber-count" title="Total connected users" aria-label="Total connected users">—</span></h1></div><div id="active-users-subscribers"><div><section id="subscriber-view" class="panel subscriber-panel"><div class="subscriber-topbar"><h2 class="visually-hidden">Subscribers</h2><div class="subscriber-shaper-toolbar"><span>RADIUS limits</span><label class="subscriber-live-toggle"><input type="checkbox" id="subscriber-live">Live traffic · 2s</label><span id="subscriber-group-pending" hidden>Address / ASN mappings pending activation</span><details id="subscriber-columns"><summary>Columns</summary><div id="subscriber-column-options"></div></details><button type="button" id="subscriber-columns-all">Show all</button><button type="button" id="subscriber-reset-filters">Clear filters</button><span id="subscriber-live-status" role="status">Live traffic off</span></div><label class="subscriber-search">Search <input id="search" type="search" maxlength="128" placeholder="Username, IP or interface"></label><small id="session-status" hidden>Waiting</small></div><div class="subscriber-live-meters"><p id="subscriber-rate-legend" hidden class="subscriber-rate-legend" aria-label="Traffic colors"><span data-tone="normal">2–50% green</span><span data-tone="warning">Above 50–80% orange</span><span data-tone="high">Above 80% red</span><span>of configured limit · below 2% or unlimited: neutral</span></p></div><p id="subscriber-shaper-note" role="status" hidden>Checking applied shaping configuration…</p><div class="scroll subscriber-shaper-scroll" tabindex="0" aria-label="Subscriber shaping table"><table id="subscriber-shaper-table"><thead><tr><th scope="col" title="Subscriber">Subscriber</th><th scope="col" title="PPP interface">Interface</th><th scope="col" title="Subscriber address">Address</th><th scope="col" title="PPPoE client MAC">MAC address</th><th scope="col" title="Session state">State</th><th scope="col" title="Session uptime">Uptime</th><th scope="col" title="Shaping status">Shaper</th><th scope="col" title="PPP upload">Total upload</th><th scope="col" title="PPP download">Total download</th><th scope="col" title="QOS bypass download, excluded from VLAN rates">QOS</th><th scope="col" title="Unlimited group">Unlimited</th><th scope="col" title="Real group">Real</th><th scope="col" title="WhatsApp group">WhatsApp</th><th scope="col" title="FBCache group">FBCache</th><th scope="col" title="GGCache group">GGCache</th><th scope="col" title="Akamai group">Akamai</th><th scope="col" title="Media group">Media</th><th scope="col" title="Cache group">Cache</th><th scope="col" title="Online group">Online</th><th scope="col" data-action="true">Action<label class="subscriber-page-size">Rows<input type="number" id="subscriber-page-size" min="1" max="50" step="1" value="10" list="subscriber-page-size-options" aria-label="Rows per page"></label><datalist id="subscriber-page-size-options"><option value="10"></option><option value="25"></option><option value="50"></option></datalist></th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager"><button id="prev" disabled>Previous</button><span id="page">Page 1</span><button id="next" disabled>Next</button></div></section></div></div></section><section id="asn_refresh-panel" role="tabpanel" aria-labelledby="asn_refresh-tab" hidden>
+ <div class="section-title"><h1>ASN Refresh</h1><span id="asn-refresh-count">—</span></div>
+ <form id="asn-refresh-form" class="panel"><h2>Daily schedule</h2><div class="fields"><label class="check"><input type="checkbox" id="asn-refresh-enabled">Enabled</label><label>Time<input type="time" id="asn-refresh-time" value="03:00" required></label><label>Timezone<input id="asn-refresh-timezone" value="Asia/Beirut" list="asn-timezones" maxlength="64" required><datalist id="asn-timezones"><option value="Asia/Beirut"></option><option value="UTC"></option></datalist></label></div><p>Automatically refresh entered ASNs and update active groups and QOS prefixes. Previous prefixes stay on lookup failure.</p><div class="setup-actions"><button type="button" id="asn-refresh-review">Review &amp; apply schedule</button><button type="button" id="asn-refresh-now">Refresh now</button></div><p id="asn-refresh-message" role="status"></p></form>
