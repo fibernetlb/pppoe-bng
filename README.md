@@ -6,9 +6,9 @@ Public signed software releases for the PPPoE/BNG dashboard. No GitHub token is 
 
 The refreshed installation ISO includes an **Updates** sidebar tab. Use **Check for updates**, then **Review & install** to install a newer signed release. The tab shows progress and history; guarded rollback is available after a software update creates a backup.
 
-Current release: [v2026.12.13.3](https://github.com/fibernetlb/pppoe-bng/releases/tag/v2026.12.13.3), x86_64, kernel `6.8.0-149-generic`.
+Current release: [v2026.12.13.4](https://github.com/fibernetlb/pppoe-bng/releases/tag/v2026.12.13.4), x86_64, kernel `6.8.0-149-generic`.
 
-This release repairs cloned PPPoE startup failing to resolve installed module dependencies. See [PPPOE-LOADER.md](PPPOE-LOADER.md) for cause, validation and the separate activation retry. It retains the [NAS Configuration page](NAS-CONFIGURATION.md) and [VLAN editor repair](FIXES.md).
+This release allows PPPoE servers on addressed Ethernet/VLAN interfaces, including management interfaces, while preserving existing IP services and activation safeguards. See [PPPOE-MANAGEMENT.md](PPPOE-MANAGEMENT.md). It retains the [module-loader repair](PPPOE-LOADER.md), [NAS Configuration page](NAS-CONFIGURATION.md) and [VLAN editor repair](FIXES.md).
 
 Fixes are distributed as immutable, versioned GitHub releases. Each compatible BNG can review and install the update independently. Publishing a release does not automatically update any server.
 

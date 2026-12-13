@@ -1,0 +1,30 @@
+--- a/pppoe_manage.go
++++ b/pppoe_manage.go
+@@ -268,16 +268,8 @@
+ 	s.Up = i.Flags&net.FlagUp != 0
+ 	s.MTU = i.MTU
+ 	s.Carrier = numberFile(filepath.Join("/sys/class/net", name, "carrier")) == 1
+-	if name == s.Uplink {
+-		return s, errors.New("The management/uplink interface cannot host this PPPoE server")
+-	}
+-	addresses, _ := i.Addrs()
+-	for _, a := range addresses {
+-		p, err := netip.ParsePrefix(a.String())
+-		if err == nil && p.Addr().IsGlobalUnicast() {
+-			return s, errors.New("Choose a subscriber interface without an assigned IP address")
+-		}
+-	}
++	// PPPoE uses separate Ethernet frame types and can coexist with IP services.
++	// Activation preserves existing interface addresses and management routes.
+ 	if i.MTU < 1500 {
+ 		return s, errors.New("Interface MTU must be at least 1500 for PPP MTU 1492")
+ 	}
+@@ -349,7 +341,7 @@
+ 	if capacity > uint64(optionsFor(s).MaxSessions) {
+ 		capacity = uint64(optionsFor(s).MaxSessions)
+ 	}
+-	return &PPPReview{Token: hex.EncodeToString(token), Expires: time.Now().Add(5 * time.Minute), Server: s, Config: cfg, Caller: caller, Revision: a.ppp.Revision, PoolRevision: a.ipPools.Revision, Snapshot: snap, Changes: []string{fmt.Sprintf("Start/restart %s on %s using %s authentication. Shared local accounts authenticate first with unlimited traffic; other usernames use RADIUS policy.", s.Name, s.Interface, optionsFor(s).AuthMode), "Single-session policy: " + optionsFor(s).SingleSession + " within this process; RADIUS must enforce one session across all NAS devices.", radiusAddressingDescription(s), "CoA uses one NAS listener restricted to the RADIUS source and secret, forwarding to private loopback listeners. Allow its UDP port through your network firewall.", "All profiles inherit shared RADIUS settings. Accounting-On/Off stays off because these processes share one NAS. Temporary verbose logs may contain subscriber identifiers.", fmt.Sprintf("Default pool capacity: %d sessions. RADIUS service pools use their own available remote addresses, limited by the shared local pool and session limit.", capacity), "Enable IPv4 forwarding and restore this server at boot. Bring its Ethernet/VLAN link chain up; keep interface IP addresses and routes unchanged.", "Existing sessions on this server disconnect on restart. Upstream routing/NAT must already cover both pools; no firewall or NAT rule is added."}}, nil
++	return &PPPReview{Token: hex.EncodeToString(token), Expires: time.Now().Add(5 * time.Minute), Server: s, Config: cfg, Caller: caller, Revision: a.ppp.Revision, PoolRevision: a.ipPools.Revision, Snapshot: snap, Changes: []string{fmt.Sprintf("Start/restart %s on %s using %s authentication. Shared local accounts authenticate first with unlimited traffic; other usernames use RADIUS policy.", s.Name, s.Interface, optionsFor(s).AuthMode), "Single-session policy: " + optionsFor(s).SingleSession + " within this process; RADIUS must enforce one session across all NAS devices.", radiusAddressingDescription(s), "CoA uses one NAS listener restricted to the RADIUS source and secret, forwarding to private loopback listeners. Allow its UDP port through your network firewall.", "All profiles inherit shared RADIUS settings. Accounting-On/Off stays off because these processes share one NAS. Temporary verbose logs may contain subscriber identifiers.", fmt.Sprintf("Default pool capacity: %d sessions. RADIUS service pools use their own available remote addresses, limited by the shared local pool and session limit.", capacity), "PPPoE may share this Ethernet/VLAN with management. Existing IP services, management addresses and routes stay in place; clients on this Layer-2 segment can discover the PPPoE server.", "Enable IPv4 forwarding and restore this server at boot. Bring its Ethernet/VLAN link chain up; keep interface IP addresses and routes unchanged.", "Existing sessions on this server disconnect on restart. Upstream routing/NAT must already cover both pools; no firewall or NAT rule is added."}}, nil
+ }
+ func (a *configAgent) applyPPP(p PPPReview) (retErr error) {
+ 	s := p.Server
