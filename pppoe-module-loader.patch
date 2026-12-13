@@ -1,0 +1,11 @@
+--- a/pppoe_manage.go
++++ b/pppoe_manage.go
+@@ -447,7 +447,7 @@
+ 		dependencies += " isp-destination-groups.service"
+ 		destinationDependency = "Requires=isp-destination-groups.service\n"
+ 	}
+-	unitText := fmt.Sprintf("[Unit]\nDescription=Dashboard PPPoE server %d\nAfter=network-online.target isp-dashboard-vlans.service isp-pppoe-links.service isp-dashboard-ip.service isp-dashboard-routes.service isp-dashboard-network.service isp-destination-groups.service\nWants=%s\n\n[Service]\nType=simple\n%sExecStartPre=/usr/sbin/ip link set dev %s up\nExecStart=/opt/accel-ppp/1.15.0/sbin/accel-pppd -c %s/accel-ppp.conf\nRestart=on-failure\nRestartSec=3\nLimitNOFILE=262144\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n", s.ID, dependencies, parentPre, s.Interface, dir)
++	unitText := fmt.Sprintf("[Unit]\nDescription=Dashboard PPPoE server %d\nAfter=network-online.target isp-dashboard-vlans.service isp-pppoe-links.service isp-dashboard-ip.service isp-dashboard-routes.service isp-dashboard-network.service isp-destination-groups.service\nWants=%s\n\n[Service]\nType=simple\nEnvironment=LD_LIBRARY_PATH=/opt/accel-ppp/1.15.0/lib64/accel-ppp\n%sExecStartPre=/usr/sbin/ip link set dev %s up\nExecStart=/opt/accel-ppp/1.15.0/sbin/accel-pppd -c %s/accel-ppp.conf\nRestart=on-failure\nRestartSec=3\nLimitNOFILE=262144\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n", s.ID, dependencies, parentPre, s.Interface, dir)
+ 	if destinationDependency != "" {
+ 		unitText = strings.Replace(unitText, "[Service]", destinationDependency+"\n[Service]", 1)
+ 	}
