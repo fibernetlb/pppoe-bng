@@ -1,0 +1,47 @@
+--- a/pool_registry.go
++++ b/pool_registry.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"context"
+ 	"crypto/rand"
+ 	"crypto/sha256"
+ 	"encoding/hex"
+@@ -50,6 +51,19 @@
+ 	}
+ 	return b.String(), nil
+ }
++// Ignore a saved disabled profile only after systemd positively confirms it
++// cannot currently consume the registry and will not start at boot. Unknown,
++// active, activating, failed or boot-enabled units retain all legacy checks.
++func (a *configAgent) poolRegistryServerIdle(s PPPServer) bool {
++ if !s.Disabled || s.Applied == 0 { return false }
++ ctx,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel()
++ raw,err:=a.engine.run(ctx,"systemctl",[]string{"show",pppUnitName(s.ID),"--property=LoadState,ActiveState,UnitFileState,MainPID"},"")
++ if err!=nil{return false}
++ props:=map[string]string{}
++ for _,line:=range strings.Split(strings.TrimSpace(raw),"\n") { k,v,ok:=strings.Cut(line,"=");if !ok||k==""{return false};if _,exists:=props[k];exists{return false};props[k]=v }
++ return props["LoadState"]=="loaded"&&props["ActiveState"]=="inactive"&&props["UnitFileState"]=="disabled"&&props["MainPID"]=="0"
++}
++
+ func (a *configAgent) poolRegistryCandidate() (string, error) {
+ 	local, _, e := a.sharedPoolRanges()
+ 	if e != nil {
+@@ -71,6 +85,7 @@
+ 		if !usesRadiusPools(s) {
+ 			continue
+ 		}
++		if a.poolRegistryServerIdle(raw) { continue }
+ 		s.HostIPs = hostIPs
+ 		if _, e = radiusPoolConfig(s); e != nil {
+ 			return "", fmt.Errorf("%s: %w", s.Name, e)
+@@ -87,7 +102,7 @@
+ 			return "", fmt.Errorf("%s needs the initial shared-pool allocator upgrade", s.Name)
+ 		}
+ 		if !samePoolBounds(v["dashboard-pool.local-start"]+"-"+v["dashboard-pool.local-end"], s.LocalPool) {
+-			return "", errors.New("Local gateway pool changes require separate server activation; this action updates remote pools only")
++			return "", fmt.Errorf("Server %d (%s): local gateway pool changes require separate server activation; this action updates remote pools only (configured %s-%s, saved %s)", s.ID, s.Interface, v["dashboard-pool.local-start"], v["dashboard-pool.local-end"], s.LocalPool)
+ 		}
+ 		fallback := v["dashboard-pool.fallback-pool"]
+ 		found := false
