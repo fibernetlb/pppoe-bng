@@ -1,0 +1,38 @@
+const {readFileSync}=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const path=require('node:path');const sourceRoot=process.argv[2]||path.join(__dirname,'src');
+class Element{
+ constructor(){this.value='';this.disabled=false;this.textContent='';this.listeners={};this.children=[];this.valid=true}
+ addEventListener(name,fn){this.listeners[name]=fn}
+ reportValidity(){return this.valid}
+ append(v){this.children.push(v)}
+ async fire(name){return this.listeners[name]?.({preventDefault(){}})}
+}
+function fixture(){
+ const elements={},calls=[],get=id=>elements[id]||(elements[id]=new Element());
+ const state={view:{revision:17,shared_saved:true,servers:[{id:1}],common:{nas_ip:'192.168.20.2',nas_id:'BNG',radius_host:'192.168.254.10',auth_port:1812,acct_port:1813,auth_mode:'radius',timeout:3,retries:3,has_secret:true,has_coa_secret:true,secret:'DO NOT SEND',coa_secret:'DO NOT SEND',echo_timeout:40,interim:60,coa:true,coa_port:1700}},fail:null,wait:null};
+ const context=vm.createContext({console,AbortController,selectedDashboardTab:'nas',dashboardCanCollect:()=>true,dashboardIsPause:e=>e.name==='DashboardPausedError',byId:get,put:(id,text)=>get(id).textContent=text,csrf:'',pppBusy:false,pppOptionBusy:false,pppOptionDirty:false,pppPlan:null,pppReady:false,pppView:null,document:{createElement:()=>new Element()},configRequest:async(p,b,s)=>{calls.push({p,b,s});if(state.fail)throw Error(state.fail);if(state.wait)return state.wait;return structuredClone(state.view)},reviewPPPServer:async(id,guard)=>{calls.push({review:id});if(guard())context.pppPlan={token:'t',all:true}}});
+ vm.runInContext('// Shared RADIUS identity editor.'+readFileSync(path.join(sourceRoot,'web/app.js'),'utf8').split('// Shared RADIUS identity editor.')[1].split('startDashboardVisibility();')[0],context);
+ return {context,get,calls,state,run:code=>vm.runInContext(code,context),load:()=>context.loadNASConfiguration()};
+}
+(async()=>{
+ let checks=0;const test=async(name,fn)=>{await fn();checks++;console.log('PASS '+name)};
+ await test('loads only the two shared identity fields',async()=>{const f=fixture();await f.load();assert.equal(f.get('nas-ip').value,'192.168.20.2');assert.equal(f.get('nas-id').value,'BNG');assert.equal(f.calls.length,1);assert.equal(f.get('nas-save').disabled,true)});
+ await test('save preserves every other setting and strips both secrets',async()=>{const f=fixture();await f.load();f.get('nas-ip').value='192.168.20.3';f.get('nas-id').value='BNG-02';await f.get('nas-form').fire('input');await f.get('nas-form').fire('submit');const req=f.calls.at(-1);assert.equal(req.p,'/api/pppoe/save-options');assert.equal(req.b.revision,17);assert.equal(req.b.options.nas_ip,'192.168.20.3');assert.equal(req.b.options.nas_id,'BNG-02');const expected={...f.state.view.common};delete expected.secret;delete expected.coa_secret;expected.nas_ip='192.168.20.3';expected.nas_id='BNG-02';assert.deepEqual(JSON.parse(JSON.stringify(req.b.options)),expected);assert.equal(f.calls.some(c=>/apply/.test(c.p)),false)});
+ await test('does not globalize independent per-server options',async()=>{const f=fixture();f.state.view.shared_saved=false;await f.load();await f.get('nas-form').fire('input');await f.get('nas-form').fire('submit');await f.get('nas-review').fire('click');assert.equal(f.calls.length,1);assert.equal(f.get('nas-ip').disabled,true)});
+ await test('unsaved inputs survive reload on resume',async()=>{const f=fixture();await f.load();f.get('nas-ip').value='192.168.20.9';await f.get('nas-form').fire('input');await f.load();assert.equal(f.calls.length,1);assert.equal(f.get('nas-ip').value,'192.168.20.9')});
+ await test('explicit reload discards edits',async()=>{const f=fixture();await f.load();f.get('nas-ip').value='1.2.3.4';await f.get('nas-form').fire('input');await f.get('nas-reload').fire('click');await new Promise(r=>setImmediate(r));assert.equal(f.get('nas-ip').value,'192.168.20.2')});
+ await test('review refuses unsaved fields',async()=>{const f=fixture();await f.load();await f.get('nas-form').fire('input');await f.get('nas-review').fire('click');assert.equal(f.calls.length,1)});
+ await test('review rechecks revision then opens existing guarded modal',async()=>{const f=fixture();await f.load();await f.get('nas-review').fire('click');assert.equal(f.calls.at(-1).review,0);assert.equal(f.get('pppoe-changes').children.length,1);assert.equal(f.calls.some(c=>/apply/.test(c.p)),false)});
+ await test('review rejects stale shared state',async()=>{const f=fixture();await f.load();f.state.view.revision++;await f.get('nas-review').fire('click');assert.equal(f.calls.some(c=>'review'in c),false);assert.match(f.get('nas-status').textContent,/changed/)});
+ await test('PPP option edit blocks save and review',async()=>{const f=fixture();await f.load();f.context.pppOptionDirty=true;await f.get('nas-review').fire('click');await f.get('nas-form').fire('input');await f.get('nas-form').fire('submit');assert.equal(f.calls.length,1)});
+ await test('invalid form makes no mutation',async()=>{const f=fixture();await f.load();await f.get('nas-form').fire('input');f.get('nas-form').valid=false;await f.get('nas-form').fire('submit');assert.equal(f.calls.length,1)});
+ await test('failed saves preserve draft and expose conflict',async()=>{const f=fixture();await f.load();await f.get('nas-form').fire('input');f.state.fail='Settings changed; reload';await f.get('nas-form').fire('submit');assert.equal(f.get('nas-save').disabled,false);assert.match(f.get('nas-status').textContent,/Settings changed/)});
+ await test('hidden tab never starts collection',async()=>{const f=fixture();f.context.selectedDashboardTab='overview';await f.load();assert.equal(f.calls.length,0)});
+ await test('leaving tab aborts reads and prevents stale rendering',async()=>{const f=fixture();let finish;f.state.wait=new Promise(r=>finish=r);const pending=f.load();f.context.selectedDashboardTab='overview';f.context.pauseNASConfiguration();assert.equal(f.calls[0].s.aborted,true);finish(f.state.view);await pending;assert.equal(f.get('nas-ip').value,'')});
+ await test('editing during initial load cannot be overwritten',async()=>{const f=fixture();let finish;f.state.wait=new Promise(r=>finish=r);const pending=f.load();f.get('nas-ip').value='1.2.3.4';await f.get('nas-form').fire('input');finish(f.state.view);await pending;assert.equal(f.get('nas-ip').value,'1.2.3.4')});
+ await test('review response after navigation cannot open modal',async()=>{const f=fixture();await f.load();let finish;f.state.wait=new Promise(r=>finish=r);const pending=f.get('nas-review').fire('click');f.context.selectedDashboardTab='overview';finish(f.state.view);await pending;assert.equal(f.calls.some(c=>'review'in c),false)});
+ const html=readFileSync(path.join(sourceRoot,'web/index.html'),'utf8'),js=readFileSync(path.join(sourceRoot,'web/app.js'),'utf8');
+ await test('navigation, visibility and inherited VLAN fix wired',async()=>{for(const id of ['nas-tab','nas-panel','nas-ip','nas-id','nas-form','nas-save','nas-review','nas-reload'])assert.equal((html.match(new RegExp('id="'+id+'"','g'))||[]).length,1);assert.ok(html.indexOf('id="nas-tab"')<html.indexOf('id="radius_attributes-tab"'));assert.ok(js.includes("else if(name==='nas')work.push(loadNASConfiguration());"));assert.ok(js.includes("if(name!=='nas'&&typeof pauseNASConfiguration==='function')pauseNASConfiguration();"));assert.ok(js.includes('if(vlanPlan.edit)vlanEditingOld=vlanPlan.name;'));new vm.Script(js)});
+ console.log(`${checks} NAS checks passed`);
+})().catch(error=>{console.error(error);process.exitCode=1});
+

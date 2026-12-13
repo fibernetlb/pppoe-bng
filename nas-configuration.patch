@@ -1,0 +1,674 @@
+--- a/settings.ts
++++ b/settings.ts
+@@ -12,12 +12,13 @@
+ const sidebarKeys=[...sidebarNavigationKeys,'interfaces'];
+ let selectedDashboardTab='overview';
+ function showTab(name:string){
++ if(name!=='nas'&&typeof pauseNASConfiguration==='function')pauseNASConfiguration();
+  if(name!=='updates'&&typeof pauseUpdates==='function')pauseUpdates();
+  if(name!=='torch')closeInterfaceTorch();
+  if(!sidebarKeys.includes(name))name='overview';selectedDashboardTab=name;if(name!=='active_users')closeSubscriberAction();if(name!=='radius_attributes'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();
+  try{localStorage.setItem('gateway-active-tab',name)}catch{}
+  for(const key of sidebarKeys){const active=key===name;byId(key+'-tab').setAttribute('aria-selected',String(active));byId(key+'-tab').setAttribute('tabindex',active?'0':'-1');byId(key+'-panel').hidden=!active}
+- byId('setup-panel').hidden=['updates','overview','active_users','ethernet','vlan_manager','interfaces','pppoe','ip','routes','qos','tuning','radius_attributes','wireos','torch'].includes(name);
++ byId('setup-panel').hidden=['nas','updates','overview','active_users','ethernet','vlan_manager','interfaces','pppoe','ip','routes','qos','tuning','radius_attributes','wireos','torch'].includes(name);
+  const more=document.querySelector<HTMLDetailsElement>('#sidebar-more');if(more){const active=more.contains(byId(name+'-tab'));more.open=active;more.dataset.active=String(active)}
+  const item=settingsNavigation.find(v=>v.key===name);
+  if(item){put('setup-title',item.title);put('setup-description',item.description)}
+@@ -32,6 +33,7 @@
+  else if(name==='qos'){if(full||!qosView)work.push(loadQOS())}
+  else if(name==='tuning'){if(full||!tuningView)work.push(loadTuning())}
+  else if(name==='radius_attributes')work.push(loadRadiusServices(),loadDestinationGroups());
++ else if(name==='nas')work.push(loadNASConfiguration());
+  else if(name==='updates')work.push(loadUpdates());
+  else if(name==='wireos')work.push(loadWireOS());
+  else if(name==='torch')work.push(openInterfaceTorch());
+--- a/dashboard_visibility.ts
++++ b/dashboard_visibility.ts
+@@ -40,6 +40,7 @@
+  }
+ }
+ function dashboardStopCollection(){
++ if(typeof pauseNASConfiguration==='function')pauseNASConfiguration();
+  if(typeof pauseUpdates==='function')pauseUpdates();
+  window.dispatchEvent(new Event("isp-torch-stop"));
+  if(typeof pauseDestinationGroups==='function')pauseDestinationGroups();
+--- a/pppoe.ts
++++ b/pppoe.ts
+@@ -1,81 +1,81 @@
+-const pppServerCapacity=128;
+-type PPPServer={thread_count?:number;burst_defaults?:{padi_limit:number;max_starting:number};pool_override?:PPPPoolPair;sid_uppercase?:boolean;pending?:boolean;options?:PPPOptions;disabled?:boolean;id:number;name:string;interface:string;local_pool:string;remote_pool:string;service_mode:string;service_name:string;dns:string;revision:number;applied_revision:number};
+-type PPPUser={server:number;username:string;enabled:boolean;has_password?:boolean};
+-type PPPView={common?:PPPOptions;shared_pools?:{local_id:number;remote_id:number};shared_saved?:boolean;revision:number;servers:PPPServer[];users:PPPUser[];csrf?:string};
+-type PPPPlan={all?:boolean;token:string;changes:string[];config:string};
+-let pppUserPage=1,pppSelectedServer=0,pppEditorRequest=0;
+-let pppView:PPPView={revision:0,servers:[],users:[]},pppBusy=false,pppReady=false,pppPlan:PPPPlan|null=null;
+-const pppServerForm=byId('pppoe-server-form') as HTMLFormElement,pppUserForm=byId('pppoe-user-form') as HTMLFormElement,pppDialog=byId('pppoe-dialog') as HTMLDialogElement;
+-const serverField=(key:string)=>pppServerForm.elements.namedItem(key) as HTMLInputElement|HTMLSelectElement;
+-const userField=(key:string)=>pppUserForm.elements.namedItem(key) as HTMLInputElement|HTMLSelectElement;
+-function pppReservedInterfaces(servers:PPPServer[],editing:number){return new Set(servers.filter(s=>s.id!==editing).map(s=>s.interface))}
+-function renderPPPInterfaces(preferred?:string){
+- const select=serverField('interface') as HTMLSelectElement,old=preferred===undefined?select.value:preferred,current=pppView.servers.find(s=>s.id===pppSelectedServer),reserved=pppReservedInterfaces(pppView.servers,current?.id||0);
+- const groups=[['Ethernet',ethernetNames.map(name=>({name,label:name}))],['VLANs',vlanRows.map(v=>({name:v.name,label:`${interfaceDisplayName(v.name)} · VLAN ${v.id} · ${v.parent}`}))]] as [string,{name:string;label:string}[]][];
+- select.replaceChildren(new Option('Choose an interface',''));const included=new Set<string>();
+- for(const [label,items] of groups){const group=document.createElement('optgroup');group.label=label;for(const v of items){if(reserved.has(v.name)||included.has(v.name))continue;included.add(v.name);group.append(new Option(v.label,v.name))}if(group.children.length)select.append(group)}
+- let warning='';
+- if(old&&!included.has(old)){
+-  if(reserved.has(old))warning=`${old} is assigned to another saved PPPoE server. Choose an unused interface.`;
+-  else if(current?.interface===old){const unavailable=new Option(old+' (unavailable)',old);unavailable.disabled=true;select.append(unavailable);warning=`${old} is unavailable. Refresh the interfaces or choose another interface.`}
+-  else warning=`${old} is unavailable. Choose an unused interface.`;
+- }
+- select.value=included.has(old)||(current?.interface===old&&!reserved.has(old))?old:'';select.setCustomValidity(warning);if(warning)select.setAttribute('aria-invalid','true');else select.removeAttribute('aria-invalid');if(warning&&!pppServerForm.hidden)put('pppoe-status',warning);
+-}
+-function pppServiceMode(){const named=serverField('service_mode').value==='named';byId('pppoe-service-name-field').hidden=!named;(serverField('service_name') as HTMLInputElement).required=named}
+-function fillPPPServer(){const s=pppView.servers.find(v=>v.id===pppSelectedServer);for(const key of ['name','local_pool','remote_pool','service_mode','service_name','dns']){const value=s?String(s[key as keyof PPPServer]):key==='service_mode'?'any':key==='dns'?pppNewServerDNS():'';serverField(key).value=value}serverField('sid_uppercase').value=String(s?!!s.sid_uppercase:true);fillPPPEditorPools(s);pppServiceMode();put('pppoe-server-editor-title',s?'Edit server':'Add server');(byId('pppoe-advanced') as HTMLDetailsElement).open=false;put('pppoe-status',s?s.applied_revision===s.revision?'Applied configuration.':'Saved changes await activation.':'Add a server, then create its local users.');renderPPPInterfaces(s?.interface||'');put('pppoe-save-server',s?'Save server changes':'Save server');renderPPPServers();byId('pppoe-live-status').hidden=true}
+-function renderPPPView(){if(!pppView.servers.some(s=>s.id===pppSelectedServer))pppSelectedServer=0;renderPPPInterfaces();const select=userField('server') as HTMLSelectElement;select.replaceChildren(new Option('All PPPoE servers','0'));select.value='0';select.disabled=true;const filter=byId('pppoe-user-filter') as HTMLSelectElement;filter.replaceChildren(new Option('All PPPoE servers',''));filter.hidden=true;renderPPPUsers();renderPPPServers();renderPPPOptionPicker()}
+-
+-async function loadPPP(){if(pppBusy)return;pppBusy=true;try{pppView=await configRequest<PPPView>('/api/pppoe');if(pppView.csrf)csrf=pppView.csrf;pppReady=true;renderPPPView();put('pppoe-status',`${pppView.servers.length} servers · ${pppView.users.length} local users`)}catch(e){if(dashboardIsPause(e))return;pppReady=false;put('pppoe-status',(e as Error).message)}finally{pppBusy=false;renderPPPServers()}}
+-function pppSetBusy(busy:boolean){pppBusy=busy;for(const id of ['pppoe-save-server','pppoe-save-user','pppoe-new-server','pppoe-bulk-open','pppoe-new-user','pppoe-server-cancel','pppoe-user-cancel'])(byId(id) as HTMLButtonElement).disabled=busy;for(const el of byId('pppoe-server-rows').querySelectorAll('button'))(el as HTMLButtonElement).disabled=busy}
+-function pppError(error:unknown,form:HTMLFormElement){if(dashboardIsPause(error))return;const e=error as ConfigError,current=pppView.servers.find(server=>server.id===pppSelectedServer);if(e.fields&&(e.fields.local_pool||e.fields.remote_pool)&&current&&!current.pool_override&&pppView.shared_pools){showTab('ip');showIPTab('pools');put('shared-pools-status',e.fields.local_pool||e.fields.remote_pool);return}if(handlePPPOptionError(e,pppSelectedServer))return;if(form===pppServerForm&&form.hidden&&Object.keys(e.fields||{}).length)fillPPPServer();put('pppoe-status',e.message||String(e));for(const [key,value] of Object.entries(e.fields||{})){const pool=form===pppServerForm&&(key==='local_pool'||key==='remote_pool'||key==='pool_override');const el=pool?byId(key==='remote_pool'?'pppoe-remote-pool':'pppoe-local-pool'):form.elements.namedItem(key);if(el instanceof HTMLElement){form.hidden=false;el.hidden=false;if(key==='dns')(byId('pppoe-advanced') as HTMLDetailsElement).open=true;renderPPPServers();el.setAttribute('aria-invalid','true');el.focus();put('pppoe-status',value);break}}}
+-async function savePPPServer(){if(!pppReady)throw Error('Reload the PPPoE tab before saving.');const id=pppSelectedServer,extra=pppNewServerPoolPayload(id);const server:Record<string,unknown>={id,sid_uppercase:serverField('sid_uppercase').value==='true',...extra.server};for(const key of ['name','interface','local_pool','remote_pool','service_mode','service_name','dns'])server[key]=serverField(key).value.trim();pppView=await configRequest<PPPView>('/api/pppoe/save-server',{revision:pppView.revision,server,...extra.request});renderPPPView();const saved=id||pppView.servers.find(s=>s.interface===server.interface)?.id||0;pppSelectedServer=saved;pppServerForm.hidden=true;fillPPPServer();put('pppoe-save-server','Save server changes');put('pppoe-status','Server saved. Add local users, then review activation.');return saved}
+-pppServerForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy)return;pppSetBusy(true);try{await savePPPServer()}catch(e){if(!dashboardIsPause(e))pppError(e,pppServerForm)}finally{pppSetBusy(false)}});
+-pppUserForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy||!pppReady)return;pppSetBusy(true);try{pppView=await configRequest<PPPView>('/api/pppoe/save-user',{revision:pppView.revision,user:{server:0,username:userField('username').value.trim(),password:userField('password').value,enabled:(userField('enabled') as HTMLInputElement).checked}});userField('password').value='';pppUserForm.hidden=true;renderPPPView();byId('pppoe-new-user').focus();put('pppoe-status','Local account saved for all PPPoE servers. Enabled accounts authenticate locally; disabled accounts use RADIUS when configured.')}catch(e){pppError(e,pppUserForm)}finally{pppSetBusy(false)}});
+-serverField('service_mode').addEventListener('change',pppServiceMode);
+-serverField('interface').addEventListener('change',()=>renderPPPInterfaces());
+-function showPPPView(name:string){pppOptionToolbar.hidden=!pppSettingTabs.includes(name);if(!pppOptionToolbar.hidden)renderPPPOptionPicker();for(const key of ['servers','users',...pppSettingTabs]){const active=key===name;byId('pppoe-'+key+'-tab').setAttribute('aria-selected',String(active));byId('pppoe-'+key+'-tab').setAttribute('tabindex',active?'0':'-1');byId('pppoe-'+key+'-view').hidden=!active}}for(const key of ['servers','users']){const tab=byId('pppoe-'+key+'-tab');tab.addEventListener('click',()=>showPPPView(key));tab.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const keys=['servers','users',...pppSettingTabs],index=keys.indexOf(key);const name=e.key==='Home'?keys[0]:e.key==='End'?keys[keys.length-1]:keys[(index+(e.key==='ArrowRight'?1:keys.length-1))%keys.length];showPPPView(name);byId('pppoe-'+name+'-tab').focus()}})}
+-function pppReviewRequest(value:unknown){
+- const id=typeof value==='number'?value:typeof value==='string'&&/^(?:0|[1-9][0-9]?)$/.test(value)?Number(value):Number.NaN;
+- if(!pppReady||!Number.isInteger(id)||id<0||id>pppServerCapacity||(id>0&&!pppView.servers.some(server=>server.id===id)))throw Error('Choose a saved PPPoE server. Reload the PPPoE tab and try Review again.');
+- return {id,path:id?'/api/pppoe/preview':'/api/pppoe/preview-all',body:id?{id}:{}};
+-}
+-async function reviewPPPServer(value:unknown){if(pppBusy)return;pppPlan=null;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;try{const {id,path,body}=pppReviewRequest(value);pppSelectedServer=id;pppSetBusy(true);pppPlan=await configRequest<PPPPlan>(path,body);pppPlan.all=!id;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review shared activation');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this restarts all enabled servers and disconnects their sessions.');put('pppoe-confirm',id?'Activate server':'Activate shared settings');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack') as HTMLInputElement).checked=false;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;pppDialog.showModal()}catch(e){if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
+-byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm') as HTMLButtonElement).disabled=!(byId('pppoe-ack') as HTMLInputElement).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
+-byId('pppoe-confirm').addEventListener('click',async()=>{if(pppBusy||!pppPlan)return;pppSetBusy(true);(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;(byId('pppoe-cancel') as HTMLButtonElement).disabled=true;try{pppView=await configRequest<PPPView>(pppPlan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:pppPlan.token,confirm:true});pppDialog.close();pppPlan=null;renderPPPView();put('pppoe-status','Saved settings activated. Test subscriber login, accounting and upstream connectivity.')}catch(e){pppPlan=null;put('pppoe-apply-status',(e as Error).message)}finally{pppSetBusy(false);(byId('pppoe-cancel') as HTMLButtonElement).disabled=false}});
+-async function checkPPPServer(id:number){if(pppBusy)return;pppSelectedServer=id;pppSetBusy(true);try{const d=await configRequest<{active:boolean;stats:string}>('/api/pppoe/status',{id});byId('pppoe-live-status').hidden=false;put('pppoe-live-status',(pppView.servers.find(s=>s.id===id)?.name||'Server')+'\n'+d.stats)}catch(e){pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
+-
+-
+-
+-function updatePPPPoolDisplay(kind:string,key:string){serverField(key).hidden=true;put('pppoe-'+kind+'-pool-hint',serverField(key).value||'Choose an enabled IP pool.')}
+-// PPPoE table sorting changes display order only; row actions retain stable server IDs.
+-const pppServerSortKeys=['name','interface','local_pool','remote_pool','service','status'];
+-let pppServerSort={key:'name',direction:'asc'};
+-try{const saved=JSON.parse(localStorage.getItem('pppoe-server-sort')||'null');if(saved&&pppServerSortKeys.includes(saved.key)&&['asc','desc'].includes(saved.direction))pppServerSort=saved}catch{}
+-const pppServerCollator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
+-function pppServerSortValue(s:PPPServer,key:string){
+- if(key==='service')return s.service_mode==='named'?s.service_name:s.service_mode==='blank'?'Without a name':'Any';
+- if(key==='status')return (s.applied_revision===0?'Not activated':s.disabled?'Disabled':'Enabled')+(s.pending||s.applied_revision!==s.revision?' Changes pending':'');
+- return String(s[key as keyof PPPServer]||'');
+-}
+-function sortedPPPServers(servers:PPPServer[]){return [...servers].sort((a,b)=>{const order=pppServerCollator.compare(pppServerSortValue(a,pppServerSort.key),pppServerSortValue(b,pppServerSort.key));return order?(pppServerSort.direction==='desc'?-order:order):a.id-b.id})}
+-function refreshPPPServerSortHeaders(){
+- for(const th of byId('pppoe-server-table').querySelectorAll<HTMLElement>('th[data-pppoe-sort]')){
+-  const selected=th.dataset.pppoeSort===pppServerSort.key;th.setAttribute('aria-sort',selected?(pppServerSort.direction==='asc'?'ascending':'descending'):'none');
+-  const arrow=th.querySelector('.pppoe-sort-arrow');if(arrow)arrow.textContent=selected?(pppServerSort.direction==='asc'?'↑':'↓'):'↕';
+- }
+-}
+-function changePPPServerSort(key:string){if(!pppServerSortKeys.includes(key))return;pppServerSort={key,direction:pppServerSort.key===key&&pppServerSort.direction==='asc'?'desc':'asc'};try{localStorage.setItem('pppoe-server-sort',JSON.stringify(pppServerSort))}catch{}renderPPPServers()}
+-function renderPPPServers(){pppBulkRefreshSelectionControls();refreshPPPServerSortHeaders();byId('pppoe-server-table').hidden=false;const rows=byId('pppoe-server-rows');rows.replaceChildren();for(const s of sortedPPPServers(pppView.servers)){const tr=document.createElement('tr');tr.dataset.serverId=String(s.id);tr.classList.toggle('ppp-bulk-selected',pppBulkSelection.has(s.id));tr.append(pppBulkSelectionCell(s,tr));for(const value of [s.name,s.interface,s.local_pool,s.remote_pool,s.service_mode==='named'?s.service_name:s.service_mode==='blank'?'Without a name':'Any'])tr.append(text('td',value));const state=text('td',s.applied_revision===0?'Not activated':s.disabled?'Disabled':'Enabled');if(s.pending||s.applied_revision!==s.revision)state.append(text('small','Changes pending'));tr.append(state);const td=document.createElement('td'),actions=document.createElement('div');actions.className='pppoe-row-actions';for(const [label,action] of [['Edit',()=>editPPPServer(s.id)],['Review',()=>reviewPPPServer(s.id)],['Status',()=>checkPPPServer(s.id)]] as [string,()=>void][]){const button=text('button',label) as HTMLButtonElement;button.type='button';if(label==='Review')button.setAttribute('aria-label','Review activation');if(label==='Status')button.setAttribute('aria-label','Check status');button.disabled=pppBusy;button.addEventListener('click',()=>{if(!pppBusy)action()});actions.append(button)}if(s.applied_revision>0){const toggle=resourceButton({kind:'server',id:s.id,enabled:!!s.disabled});toggle.disabled=pppBusy;actions.append(toggle)}actions.append(deleteButton({kind:'server',id:s.id}));td.append(actions);tr.append(td);rows.append(tr)}if(!pppView.servers.length){const tr=document.createElement('tr'),td=text('td','No PPPoE servers yet. Click Add server to create one.');td.setAttribute('colspan','8');tr.append(td);rows.append(tr)}}
+-async function editPPPServer(id:number){if(pppBusy)return;const request=++pppEditorRequest;if(id===0){if(!pppDefaultsReady||!ipPoolsReady){await Promise.all([pppDefaultsReady?Promise.resolve():loadPPPDefaults(),ipPoolsReady?Promise.resolve():loadIPPools()]);if(request!==pppEditorRequest||!dashboardCanCollect()||byId('pppoe-panel').hidden)return}if(!pppDefaultsReady||!ipPoolsReady){put('pppoe-status','Load new server defaults and IP pools before adding a server.');return}}pppSelectedServer=id;pppServerForm.hidden=false;fillPPPServer();serverField('name').focus()}
+-function editPPPUser(user?:PPPUser){if(pppBusy)return;pppUserForm.reset();pppUserForm.hidden=false;userField('server').disabled=true;(userField('username') as HTMLInputElement).readOnly=!!user;(userField('password') as HTMLInputElement).required=!user;userField('server').value='0';userField('username').value=user?.username||'';(userField('enabled') as HTMLInputElement).checked=user?user.enabled:true;put('pppoe-user-editor-title',user?'Edit user':'Add user');put('pppoe-save-user',user?'Save changes':'Save user');put('pppoe-password-hint',user?'Leave blank to keep the password.':'Required for a new user.');userField(user?'password':'username').focus()}
+-function renderPPPUsers(){const query=(byId('pppoe-user-search') as HTMLInputElement).value.trim().toLowerCase(),server=(byId('pppoe-user-filter') as HTMLSelectElement).value;const matches=pppView.users.filter(u=>(!server||String(u.server)===server)&&u.username.toLowerCase().includes(query));pppUserPage=Math.max(1,Math.min(pppUserPage,Math.ceil(matches.length/50)||1));const rows=byId('pppoe-user-rows');rows.replaceChildren();for(const u of matches.slice((pppUserPage-1)*50,pppUserPage*50)){const tr=document.createElement('tr');for(const value of ['All PPPoE servers',u.username,u.enabled?'Enabled':'Disabled'])tr.append(text('td',value));const td=document.createElement('td'),edit=text('button','Edit') as HTMLButtonElement;edit.type='button';edit.addEventListener('click',()=>editPPPUser(u));td.append(edit,resourceButton({kind:'user',server:u.server,username:u.username,enabled:!u.enabled}),deleteButton({kind:'user',server:u.server,username:u.username}));tr.append(td);rows.append(tr)}if(!matches.length){const tr=document.createElement('tr'),td=text('td',pppView.users.length?'No matching users.':'No local users yet. Add a user to get started.');td.setAttribute('colspan','4');tr.append(td);rows.append(tr)}put('pppoe-user-page',`Page ${pppUserPage} · ${matches.length} users`);(byId('pppoe-user-prev') as HTMLButtonElement).disabled=pppUserPage<=1;(byId('pppoe-user-next') as HTMLButtonElement).disabled=pppUserPage*50>=matches.length}
+-byId('pppoe-new-server').addEventListener('click',()=>editPPPServer(0));
+-byId('pppoe-server-cancel').addEventListener('click',()=>{pppServerForm.hidden=true;fillPPPServer();byId('pppoe-new-server').focus()});
+-byId('pppoe-new-user').addEventListener('click',()=>editPPPUser());
+-byId('pppoe-user-cancel').addEventListener('click',()=>{userField('password').value='';pppUserForm.hidden=true;byId('pppoe-new-user').focus()});
+-byId('pppoe-user-search').addEventListener('input',()=>{pppUserPage=1;renderPPPUsers()});byId('pppoe-user-filter').addEventListener('change',()=>{pppUserPage=1;renderPPPUsers()});
+-byId('pppoe-user-prev').addEventListener('click',()=>{pppUserPage--;renderPPPUsers()});byId('pppoe-user-next').addEventListener('click',()=>{pppUserPage++;renderPPPUsers()});
+-pppServerForm.addEventListener('invalid',e=>{const el=e.target as HTMLElement;el.hidden=false;if(el.closest('#pppoe-advanced'))(byId('pppoe-advanced') as HTMLDetailsElement).open=true},true);
+-
+-for(const th of byId('pppoe-server-table').querySelectorAll<HTMLElement>('th[data-pppoe-sort]'))th.querySelector('button')!.addEventListener('click',()=>changePPPServerSort(th.dataset.pppoeSort!));
++const pppServerCapacity=128;
++type PPPServer={thread_count?:number;burst_defaults?:{padi_limit:number;max_starting:number};pool_override?:PPPPoolPair;sid_uppercase?:boolean;pending?:boolean;options?:PPPOptions;disabled?:boolean;id:number;name:string;interface:string;local_pool:string;remote_pool:string;service_mode:string;service_name:string;dns:string;revision:number;applied_revision:number};
++type PPPUser={server:number;username:string;enabled:boolean;has_password?:boolean};
++type PPPView={common?:PPPOptions;shared_pools?:{local_id:number;remote_id:number};shared_saved?:boolean;revision:number;servers:PPPServer[];users:PPPUser[];csrf?:string};
++type PPPPlan={all?:boolean;token:string;changes:string[];config:string};
++let pppUserPage=1,pppSelectedServer=0,pppEditorRequest=0;
++let pppView:PPPView={revision:0,servers:[],users:[]},pppBusy=false,pppReady=false,pppPlan:PPPPlan|null=null;
++const pppServerForm=byId('pppoe-server-form') as HTMLFormElement,pppUserForm=byId('pppoe-user-form') as HTMLFormElement,pppDialog=byId('pppoe-dialog') as HTMLDialogElement;
++const serverField=(key:string)=>pppServerForm.elements.namedItem(key) as HTMLInputElement|HTMLSelectElement;
++const userField=(key:string)=>pppUserForm.elements.namedItem(key) as HTMLInputElement|HTMLSelectElement;
++function pppReservedInterfaces(servers:PPPServer[],editing:number){return new Set(servers.filter(s=>s.id!==editing).map(s=>s.interface))}
++function renderPPPInterfaces(preferred?:string){
++ const select=serverField('interface') as HTMLSelectElement,old=preferred===undefined?select.value:preferred,current=pppView.servers.find(s=>s.id===pppSelectedServer),reserved=pppReservedInterfaces(pppView.servers,current?.id||0);
++ const groups=[['Ethernet',ethernetNames.map(name=>({name,label:name}))],['VLANs',vlanRows.map(v=>({name:v.name,label:`${interfaceDisplayName(v.name)} · VLAN ${v.id} · ${v.parent}`}))]] as [string,{name:string;label:string}[]][];
++ select.replaceChildren(new Option('Choose an interface',''));const included=new Set<string>();
++ for(const [label,items] of groups){const group=document.createElement('optgroup');group.label=label;for(const v of items){if(reserved.has(v.name)||included.has(v.name))continue;included.add(v.name);group.append(new Option(v.label,v.name))}if(group.children.length)select.append(group)}
++ let warning='';
++ if(old&&!included.has(old)){
++  if(reserved.has(old))warning=`${old} is assigned to another saved PPPoE server. Choose an unused interface.`;
++  else if(current?.interface===old){const unavailable=new Option(old+' (unavailable)',old);unavailable.disabled=true;select.append(unavailable);warning=`${old} is unavailable. Refresh the interfaces or choose another interface.`}
++  else warning=`${old} is unavailable. Choose an unused interface.`;
++ }
++ select.value=included.has(old)||(current?.interface===old&&!reserved.has(old))?old:'';select.setCustomValidity(warning);if(warning)select.setAttribute('aria-invalid','true');else select.removeAttribute('aria-invalid');if(warning&&!pppServerForm.hidden)put('pppoe-status',warning);
++}
++function pppServiceMode(){const named=serverField('service_mode').value==='named';byId('pppoe-service-name-field').hidden=!named;(serverField('service_name') as HTMLInputElement).required=named}
++function fillPPPServer(){const s=pppView.servers.find(v=>v.id===pppSelectedServer);for(const key of ['name','local_pool','remote_pool','service_mode','service_name','dns']){const value=s?String(s[key as keyof PPPServer]):key==='service_mode'?'any':key==='dns'?pppNewServerDNS():'';serverField(key).value=value}serverField('sid_uppercase').value=String(s?!!s.sid_uppercase:true);fillPPPEditorPools(s);pppServiceMode();put('pppoe-server-editor-title',s?'Edit server':'Add server');(byId('pppoe-advanced') as HTMLDetailsElement).open=false;put('pppoe-status',s?s.applied_revision===s.revision?'Applied configuration.':'Saved changes await activation.':'Add a server, then create its local users.');renderPPPInterfaces(s?.interface||'');put('pppoe-save-server',s?'Save server changes':'Save server');renderPPPServers();byId('pppoe-live-status').hidden=true}
++function renderPPPView(){if(!pppView.servers.some(s=>s.id===pppSelectedServer))pppSelectedServer=0;renderPPPInterfaces();const select=userField('server') as HTMLSelectElement;select.replaceChildren(new Option('All PPPoE servers','0'));select.value='0';select.disabled=true;const filter=byId('pppoe-user-filter') as HTMLSelectElement;filter.replaceChildren(new Option('All PPPoE servers',''));filter.hidden=true;renderPPPUsers();renderPPPServers();renderPPPOptionPicker()}
++
++async function loadPPP(){if(pppBusy)return;pppBusy=true;try{pppView=await configRequest<PPPView>('/api/pppoe');if(pppView.csrf)csrf=pppView.csrf;pppReady=true;renderPPPView();put('pppoe-status',`${pppView.servers.length} servers · ${pppView.users.length} local users`)}catch(e){if(dashboardIsPause(e))return;pppReady=false;put('pppoe-status',(e as Error).message)}finally{pppBusy=false;renderPPPServers()}}
++function pppSetBusy(busy:boolean){pppBusy=busy;for(const id of ['pppoe-save-server','pppoe-save-user','pppoe-new-server','pppoe-bulk-open','pppoe-new-user','pppoe-server-cancel','pppoe-user-cancel'])(byId(id) as HTMLButtonElement).disabled=busy;for(const el of byId('pppoe-server-rows').querySelectorAll('button'))(el as HTMLButtonElement).disabled=busy}
++function pppError(error:unknown,form:HTMLFormElement){if(dashboardIsPause(error))return;const e=error as ConfigError,current=pppView.servers.find(server=>server.id===pppSelectedServer);if(e.fields&&(e.fields.local_pool||e.fields.remote_pool)&&current&&!current.pool_override&&pppView.shared_pools){showTab('ip');showIPTab('pools');put('shared-pools-status',e.fields.local_pool||e.fields.remote_pool);return}if(handlePPPOptionError(e,pppSelectedServer))return;if(form===pppServerForm&&form.hidden&&Object.keys(e.fields||{}).length)fillPPPServer();put('pppoe-status',e.message||String(e));for(const [key,value] of Object.entries(e.fields||{})){const pool=form===pppServerForm&&(key==='local_pool'||key==='remote_pool'||key==='pool_override');const el=pool?byId(key==='remote_pool'?'pppoe-remote-pool':'pppoe-local-pool'):form.elements.namedItem(key);if(el instanceof HTMLElement){form.hidden=false;el.hidden=false;if(key==='dns')(byId('pppoe-advanced') as HTMLDetailsElement).open=true;renderPPPServers();el.setAttribute('aria-invalid','true');el.focus();put('pppoe-status',value);break}}}
++async function savePPPServer(){if(!pppReady)throw Error('Reload the PPPoE tab before saving.');const id=pppSelectedServer,extra=pppNewServerPoolPayload(id);const server:Record<string,unknown>={id,sid_uppercase:serverField('sid_uppercase').value==='true',...extra.server};for(const key of ['name','interface','local_pool','remote_pool','service_mode','service_name','dns'])server[key]=serverField(key).value.trim();pppView=await configRequest<PPPView>('/api/pppoe/save-server',{revision:pppView.revision,server,...extra.request});renderPPPView();const saved=id||pppView.servers.find(s=>s.interface===server.interface)?.id||0;pppSelectedServer=saved;pppServerForm.hidden=true;fillPPPServer();put('pppoe-save-server','Save server changes');put('pppoe-status','Server saved. Add local users, then review activation.');return saved}
++pppServerForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy)return;pppSetBusy(true);try{await savePPPServer()}catch(e){if(!dashboardIsPause(e))pppError(e,pppServerForm)}finally{pppSetBusy(false)}});
++pppUserForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy||!pppReady)return;pppSetBusy(true);try{pppView=await configRequest<PPPView>('/api/pppoe/save-user',{revision:pppView.revision,user:{server:0,username:userField('username').value.trim(),password:userField('password').value,enabled:(userField('enabled') as HTMLInputElement).checked}});userField('password').value='';pppUserForm.hidden=true;renderPPPView();byId('pppoe-new-user').focus();put('pppoe-status','Local account saved for all PPPoE servers. Enabled accounts authenticate locally; disabled accounts use RADIUS when configured.')}catch(e){pppError(e,pppUserForm)}finally{pppSetBusy(false)}});
++serverField('service_mode').addEventListener('change',pppServiceMode);
++serverField('interface').addEventListener('change',()=>renderPPPInterfaces());
++function showPPPView(name:string){pppOptionToolbar.hidden=!pppSettingTabs.includes(name);if(!pppOptionToolbar.hidden)renderPPPOptionPicker();for(const key of ['servers','users',...pppSettingTabs]){const active=key===name;byId('pppoe-'+key+'-tab').setAttribute('aria-selected',String(active));byId('pppoe-'+key+'-tab').setAttribute('tabindex',active?'0':'-1');byId('pppoe-'+key+'-view').hidden=!active}}for(const key of ['servers','users']){const tab=byId('pppoe-'+key+'-tab');tab.addEventListener('click',()=>showPPPView(key));tab.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const keys=['servers','users',...pppSettingTabs],index=keys.indexOf(key);const name=e.key==='Home'?keys[0]:e.key==='End'?keys[keys.length-1]:keys[(index+(e.key==='ArrowRight'?1:keys.length-1))%keys.length];showPPPView(name);byId('pppoe-'+name+'-tab').focus()}})}
++function pppReviewRequest(value:unknown){
++ const id=typeof value==='number'?value:typeof value==='string'&&/^(?:0|[1-9][0-9]?)$/.test(value)?Number(value):Number.NaN;
++ if(!pppReady||!Number.isInteger(id)||id<0||id>pppServerCapacity||(id>0&&!pppView.servers.some(server=>server.id===id)))throw Error('Choose a saved PPPoE server. Reload the PPPoE tab and try Review again.');
++ return {id,path:id?'/api/pppoe/preview':'/api/pppoe/preview-all',body:id?{id}:{}};
++}
++async function reviewPPPServer(value:unknown,canOpen:()=>boolean=()=>true){if(pppBusy)return;pppPlan=null;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;try{const {id,path,body}=pppReviewRequest(value);pppSelectedServer=id;pppSetBusy(true);pppPlan=await configRequest<PPPPlan>(path,body);if(!canOpen()){pppPlan=null;return}pppPlan.all=!id;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review shared activation');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this restarts all enabled servers and disconnects their sessions.');put('pppoe-confirm',id?'Activate server':'Activate shared settings');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack') as HTMLInputElement).checked=false;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;pppDialog.showModal()}catch(e){if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
++byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm') as HTMLButtonElement).disabled=!(byId('pppoe-ack') as HTMLInputElement).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
++byId('pppoe-confirm').addEventListener('click',async()=>{if(pppBusy||!pppPlan)return;pppSetBusy(true);(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;(byId('pppoe-cancel') as HTMLButtonElement).disabled=true;try{pppView=await configRequest<PPPView>(pppPlan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:pppPlan.token,confirm:true});pppDialog.close();pppPlan=null;renderPPPView();put('pppoe-status','Saved settings activated. Test subscriber login, accounting and upstream connectivity.')}catch(e){pppPlan=null;put('pppoe-apply-status',(e as Error).message)}finally{pppSetBusy(false);(byId('pppoe-cancel') as HTMLButtonElement).disabled=false}});
++async function checkPPPServer(id:number){if(pppBusy)return;pppSelectedServer=id;pppSetBusy(true);try{const d=await configRequest<{active:boolean;stats:string}>('/api/pppoe/status',{id});byId('pppoe-live-status').hidden=false;put('pppoe-live-status',(pppView.servers.find(s=>s.id===id)?.name||'Server')+'\n'+d.stats)}catch(e){pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
++
++
++
++function updatePPPPoolDisplay(kind:string,key:string){serverField(key).hidden=true;put('pppoe-'+kind+'-pool-hint',serverField(key).value||'Choose an enabled IP pool.')}
++// PPPoE table sorting changes display order only; row actions retain stable server IDs.
++const pppServerSortKeys=['name','interface','local_pool','remote_pool','service','status'];
++let pppServerSort={key:'name',direction:'asc'};
++try{const saved=JSON.parse(localStorage.getItem('pppoe-server-sort')||'null');if(saved&&pppServerSortKeys.includes(saved.key)&&['asc','desc'].includes(saved.direction))pppServerSort=saved}catch{}
++const pppServerCollator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
++function pppServerSortValue(s:PPPServer,key:string){
++ if(key==='service')return s.service_mode==='named'?s.service_name:s.service_mode==='blank'?'Without a name':'Any';
++ if(key==='status')return (s.applied_revision===0?'Not activated':s.disabled?'Disabled':'Enabled')+(s.pending||s.applied_revision!==s.revision?' Changes pending':'');
++ return String(s[key as keyof PPPServer]||'');
++}
++function sortedPPPServers(servers:PPPServer[]){return [...servers].sort((a,b)=>{const order=pppServerCollator.compare(pppServerSortValue(a,pppServerSort.key),pppServerSortValue(b,pppServerSort.key));return order?(pppServerSort.direction==='desc'?-order:order):a.id-b.id})}
++function refreshPPPServerSortHeaders(){
++ for(const th of byId('pppoe-server-table').querySelectorAll<HTMLElement>('th[data-pppoe-sort]')){
++  const selected=th.dataset.pppoeSort===pppServerSort.key;th.setAttribute('aria-sort',selected?(pppServerSort.direction==='asc'?'ascending':'descending'):'none');
++  const arrow=th.querySelector('.pppoe-sort-arrow');if(arrow)arrow.textContent=selected?(pppServerSort.direction==='asc'?'↑':'↓'):'↕';
++ }
++}
++function changePPPServerSort(key:string){if(!pppServerSortKeys.includes(key))return;pppServerSort={key,direction:pppServerSort.key===key&&pppServerSort.direction==='asc'?'desc':'asc'};try{localStorage.setItem('pppoe-server-sort',JSON.stringify(pppServerSort))}catch{}renderPPPServers()}
++function renderPPPServers(){pppBulkRefreshSelectionControls();refreshPPPServerSortHeaders();byId('pppoe-server-table').hidden=false;const rows=byId('pppoe-server-rows');rows.replaceChildren();for(const s of sortedPPPServers(pppView.servers)){const tr=document.createElement('tr');tr.dataset.serverId=String(s.id);tr.classList.toggle('ppp-bulk-selected',pppBulkSelection.has(s.id));tr.append(pppBulkSelectionCell(s,tr));for(const value of [s.name,s.interface,s.local_pool,s.remote_pool,s.service_mode==='named'?s.service_name:s.service_mode==='blank'?'Without a name':'Any'])tr.append(text('td',value));const state=text('td',s.applied_revision===0?'Not activated':s.disabled?'Disabled':'Enabled');if(s.pending||s.applied_revision!==s.revision)state.append(text('small','Changes pending'));tr.append(state);const td=document.createElement('td'),actions=document.createElement('div');actions.className='pppoe-row-actions';for(const [label,action] of [['Edit',()=>editPPPServer(s.id)],['Review',()=>reviewPPPServer(s.id)],['Status',()=>checkPPPServer(s.id)]] as [string,()=>void][]){const button=text('button',label) as HTMLButtonElement;button.type='button';if(label==='Review')button.setAttribute('aria-label','Review activation');if(label==='Status')button.setAttribute('aria-label','Check status');button.disabled=pppBusy;button.addEventListener('click',()=>{if(!pppBusy)action()});actions.append(button)}if(s.applied_revision>0){const toggle=resourceButton({kind:'server',id:s.id,enabled:!!s.disabled});toggle.disabled=pppBusy;actions.append(toggle)}actions.append(deleteButton({kind:'server',id:s.id}));td.append(actions);tr.append(td);rows.append(tr)}if(!pppView.servers.length){const tr=document.createElement('tr'),td=text('td','No PPPoE servers yet. Click Add server to create one.');td.setAttribute('colspan','8');tr.append(td);rows.append(tr)}}
++async function editPPPServer(id:number){if(pppBusy)return;const request=++pppEditorRequest;if(id===0){if(!pppDefaultsReady||!ipPoolsReady){await Promise.all([pppDefaultsReady?Promise.resolve():loadPPPDefaults(),ipPoolsReady?Promise.resolve():loadIPPools()]);if(request!==pppEditorRequest||!dashboardCanCollect()||byId('pppoe-panel').hidden)return}if(!pppDefaultsReady||!ipPoolsReady){put('pppoe-status','Load new server defaults and IP pools before adding a server.');return}}pppSelectedServer=id;pppServerForm.hidden=false;fillPPPServer();serverField('name').focus()}
++function editPPPUser(user?:PPPUser){if(pppBusy)return;pppUserForm.reset();pppUserForm.hidden=false;userField('server').disabled=true;(userField('username') as HTMLInputElement).readOnly=!!user;(userField('password') as HTMLInputElement).required=!user;userField('server').value='0';userField('username').value=user?.username||'';(userField('enabled') as HTMLInputElement).checked=user?user.enabled:true;put('pppoe-user-editor-title',user?'Edit user':'Add user');put('pppoe-save-user',user?'Save changes':'Save user');put('pppoe-password-hint',user?'Leave blank to keep the password.':'Required for a new user.');userField(user?'password':'username').focus()}
++function renderPPPUsers(){const query=(byId('pppoe-user-search') as HTMLInputElement).value.trim().toLowerCase(),server=(byId('pppoe-user-filter') as HTMLSelectElement).value;const matches=pppView.users.filter(u=>(!server||String(u.server)===server)&&u.username.toLowerCase().includes(query));pppUserPage=Math.max(1,Math.min(pppUserPage,Math.ceil(matches.length/50)||1));const rows=byId('pppoe-user-rows');rows.replaceChildren();for(const u of matches.slice((pppUserPage-1)*50,pppUserPage*50)){const tr=document.createElement('tr');for(const value of ['All PPPoE servers',u.username,u.enabled?'Enabled':'Disabled'])tr.append(text('td',value));const td=document.createElement('td'),edit=text('button','Edit') as HTMLButtonElement;edit.type='button';edit.addEventListener('click',()=>editPPPUser(u));td.append(edit,resourceButton({kind:'user',server:u.server,username:u.username,enabled:!u.enabled}),deleteButton({kind:'user',server:u.server,username:u.username}));tr.append(td);rows.append(tr)}if(!matches.length){const tr=document.createElement('tr'),td=text('td',pppView.users.length?'No matching users.':'No local users yet. Add a user to get started.');td.setAttribute('colspan','4');tr.append(td);rows.append(tr)}put('pppoe-user-page',`Page ${pppUserPage} · ${matches.length} users`);(byId('pppoe-user-prev') as HTMLButtonElement).disabled=pppUserPage<=1;(byId('pppoe-user-next') as HTMLButtonElement).disabled=pppUserPage*50>=matches.length}
++byId('pppoe-new-server').addEventListener('click',()=>editPPPServer(0));
++byId('pppoe-server-cancel').addEventListener('click',()=>{pppServerForm.hidden=true;fillPPPServer();byId('pppoe-new-server').focus()});
++byId('pppoe-new-user').addEventListener('click',()=>editPPPUser());
++byId('pppoe-user-cancel').addEventListener('click',()=>{userField('password').value='';pppUserForm.hidden=true;byId('pppoe-new-user').focus()});
++byId('pppoe-user-search').addEventListener('input',()=>{pppUserPage=1;renderPPPUsers()});byId('pppoe-user-filter').addEventListener('change',()=>{pppUserPage=1;renderPPPUsers()});
++byId('pppoe-user-prev').addEventListener('click',()=>{pppUserPage--;renderPPPUsers()});byId('pppoe-user-next').addEventListener('click',()=>{pppUserPage++;renderPPPUsers()});
++pppServerForm.addEventListener('invalid',e=>{const el=e.target as HTMLElement;el.hidden=false;if(el.closest('#pppoe-advanced'))(byId('pppoe-advanced') as HTMLDetailsElement).open=true},true);
++
++for(const th of byId('pppoe-server-table').querySelectorAll<HTMLElement>('th[data-pppoe-sort]'))th.querySelector('button')!.addEventListener('click',()=>changePPPServerSort(th.dataset.pppoeSort!));
+--- a/vlans.ts
++++ b/vlans.ts
+@@ -1,131 +1,131 @@
+-type VLANRow={label?:string;name:string;id:number;parent:string;state:string;protocol:string;managed:boolean;admin_up?:boolean};
+-type VLANPlan={token:string;message:string;edit?:boolean};
+-function vlanDisplayName(v:VLANRow){return v.label||v.name}
+-function interfaceDisplayName(name:string){const v=vlanRows.find(v=>v.name===name);return v&&v.label&&v.label!==name?`${v.label} (${name})`:name}
+-let vlanEditingOld='';let vlanRows:VLANRow[]=[],ethernetNames:string[]=[],vlanLoading=false,vlanBusy=false,vlanPlan:VLANPlan|null=null;
+-const vlanForm=byId('vlan-form') as HTMLFormElement,vlanDialog=byId('vlan-dialog') as HTMLDialogElement;
+-function vlanField(key:string){return vlanForm.elements.namedItem(key) as HTMLInputElement|HTMLSelectElement}
+-function updateVLANParents(nics?:NIC[]){if(nics){ethernetNames=nics.map(n=>n.name);interfaceNICs=nics;}renderInterfacePicker();renderPPPInterfaces();refreshAddressInterfaces();const select=vlanField('parent') as HTMLSelectElement,old=select.value;const names=[...new Set([...ethernetNames,...vlanRows.map(v=>v.name)])].sort();if(old&&!names.includes(old))names.push(old);select.replaceChildren(new Option('Choose an interface',''),...names.map(n=>new Option(interfaceDisplayName(n),n)));select.value=old;refreshBulkVLANParents()}
+-async function loadVLANs(){if(vlanLoading)return;vlanLoading=true;try{const d=await configRequest<{rows:VLANRow[];csrf?:string}>('/api/vlans');if(d.csrf)csrf=d.csrf;vlanRows=d.rows||[];const rows=byId('vlan-rows');rows.replaceChildren();for(const v of [...vlanRows].sort((a,b)=>a.name.localeCompare(b.name))){const tr=document.createElement('tr');for(const value of [interfaceDisplayName(v.name),String(v.id),v.parent,v.state||'Unknown',v.protocol,v.managed?'Yes':'No'])tr.append(text('td',value));const action=document.createElement('td'),detail=text('button','Details') as HTMLButtonElement;detail.type='button';detail.addEventListener('click',()=>{showTab('interfaces');interfacePicker.value=v.name;renderInterfaceDetails();byId('interface-hardware').replaceChildren()});const edit=text('button','Edit') as HTMLButtonElement;edit.type='button';edit.addEventListener('click',()=>{vlanEditingOld=v.name;vlanField('id').value=String(v.id);vlanField('name').value=vlanDisplayName(v);vlanField('interface_name').value=v.name;vlanField('parent').value=v.parent;put('vlan-review','Review VLAN edit');put('vlan-status','Editing '+vlanDisplayName(v)+'. A name-only edit keeps traffic running.');vlanField('name').focus()});action.append(detail,edit,interfaceTorchShortcut(v.name),resourceButton({kind:'vlan',name:v.name,enabled:!(v.admin_up??v.state==='up')}));if(v.managed)action.append(deleteButton({kind:'vlan',name:v.name}));edit.disabled=!v.managed;tr.append(action);tr.dataset.interface=v.name;rows.append(tr)}if(!vlanRows.length){const tr=document.createElement('tr'),td=text('td','No VLAN interfaces configured.');td.setAttribute('colspan','17');tr.append(td);rows.append(tr)}updateVLANParents();renderVLANMetrics()}catch(e){if(dashboardIsPause(e))return;put('vlan-status','Could not refresh VLANs: '+(e as Error).message)}finally{vlanLoading=false}}
+-function vlanError(e:unknown){const error=e as ConfigError;put('vlan-status',error.message||String(e));for(const [key,message] of Object.entries(error.fields||{})){const field=key==='label'?'name':key==='name'?'interface_name':key;vlanField(field).setAttribute('aria-invalid','true');put('vlan-status',message);vlanField(field).focus();break}}
+-vlanForm.addEventListener('submit',async e=>{e.preventDefault();if(vlanBusy)return;vlanBusy=true;(byId('vlan-review') as HTMLButtonElement).disabled=true;for(const key of ['id','name','interface_name','parent'])vlanField(key).removeAttribute('aria-invalid');try{vlanPlan=await configRequest<VLANPlan>(vlanEditingOld?'/api/vlans/edit/preview':'/api/vlans/preview',{...(vlanEditingOld?{old_name:vlanEditingOld}:{}),id:Number(vlanField('id').value),name:vlanField('interface_name').value.trim(),label:vlanField('name').value,parent:vlanField('parent').value});vlanPlan.edit=!!vlanEditingOld;put('vlan-confirm',vlanPlan.edit?'Confirm VLAN edit':'Confirm add');put('vlan-plan',vlanPlan.message);put('vlan-apply-status','');vlanDialog.showModal()}catch(e){if(dashboardIsPause(e))return;vlanError(e)}finally{vlanBusy=false;(byId('vlan-review') as HTMLButtonElement).disabled=false}});
+-byId('vlan-cancel').addEventListener('click',()=>{vlanDialog.close();vlanPlan=null});vlanDialog.addEventListener('cancel',e=>{if(vlanBusy)e.preventDefault();else vlanPlan=null});
+-byId('vlan-confirm').addEventListener('click',async()=>{if(vlanBusy||!vlanPlan)return;vlanBusy=true;for(const id of ['vlan-confirm','vlan-cancel'])(byId(id) as HTMLButtonElement).disabled=true;try{const d=await configRequest<{message:string}>(vlanPlan.edit?'/api/vlans/edit/apply':'/api/vlans/apply',{token:vlanPlan.token,confirm:true});vlanDialog.close();if(vlanPlan.edit)vlanEditingOld=vlanPlan.name;vlanPlan=null;put('vlan-status',d.message);await loadVLANs()}catch(e){if(dashboardIsPause(e))return;put('vlan-apply-status',(e as Error).message);vlanPlan=null;(byId('vlan-confirm') as HTMLButtonElement).disabled=true}finally{vlanBusy=false;(byId('vlan-cancel') as HTMLButtonElement).disabled=false;if(vlanPlan)(byId('vlan-confirm') as HTMLButtonElement).disabled=false}});
+-vlanDialog.addEventListener('close',()=>{(byId('vlan-confirm') as HTMLButtonElement).disabled=false});
+-
+-
+-
+-// New VLANs receive a predictable system name; explicit names and edits are preserved.
+-let vlanAutomaticInterface='';
+-function fillNewVLANInterface(){
+- if(vlanEditingOld)return;
+- const id=vlanField('id').value.trim(),field=vlanField('interface_name');
+- const automatic=/^\d+$/.test(id)&&Number(id)>=1&&Number(id)<=4094?'VLAN'+Number(id):'';
+- if(!field.value||field.value===vlanAutomaticInterface)field.value=automatic;
+- vlanAutomaticInterface=automatic;
+-}
+-vlanField('id').addEventListener('input',fillNewVLANInterface);
+-
+-function parseBulkVLANIDs(value:string):number[]{
+- const entries=value.trim().split(/[\s,]+/).filter(Boolean),ids=new Set<number>();
+- if(!entries.length)throw Error('Enter VLAN IDs or ranges.');
+- for(const entry of entries){
+-  const match=entry.match(/^(\d+)(?:-(\d+))?$/);
+-  if(!match)throw Error('Use IDs or ranges such as 100,102,200-210.');
+-  const first=Number(match[1]),last=Number(match[2]||match[1]);
+-  if(first<1||last>4094||last<first)throw Error('VLAN IDs must be 1–4094, with ranges in ascending order.');
+-  if(last-first>=256)throw Error('Add at most 256 VLANs per batch.');
+-  for(let id=first;id<=last;id++){ids.add(id);if(ids.size>256)throw Error('Add at most 256 VLANs per batch.')}
+- }
+- return [...ids].sort((a,b)=>a-b);
+-}
+-type BulkVLANItem={id:number;name:string;label:string;parent:string};
+-const bulkVLANForm=byId('bulk-vlan-form') as HTMLFormElement,bulkVLANDialog=byId('bulk-vlan-dialog') as HTMLDialogElement;
+-let bulkVLANPlan:BulkVLANItem[]=[];
+-function bulkVLANField(key:string){return bulkVLANForm.elements.namedItem(key) as HTMLInputElement|HTMLSelectElement}
+-function refreshBulkVLANParents(){const picker=bulkVLANField('parent') as HTMLSelectElement,old=picker.value;picker.replaceChildren(...Array.from((vlanField('parent') as HTMLSelectElement).options).map(o=>new Option(o.text,o.value)));picker.value=old}
+-type BulkVLANExcluded={id:number;reason:string};
+-let bulkVLANExcluded:BulkVLANExcluded[]=[];
+-function excludeExistingBulkVLANs(plan:BulkVLANItem[],existing:VLANRow[]){
+- const remaining:BulkVLANItem[]=[],excluded:BulkVLANExcluded[]=[];
+- for(const item of plan){
+-  const duplicate=existing.find(v=>v.id===item.id&&v.parent===item.parent&&v.protocol==='802.1Q');
+-  const collision=existing.find(v=>v.name===item.name);
+-  if(duplicate)excluded.push({id:item.id,reason:`Already exists on ${item.parent} as ${duplicate.name}`});
+-  else if(collision)excluded.push({id:item.id,reason:`Interface ${item.name} already exists on ${collision.parent}`});
+-  else remaining.push(item);
+- }
+- return {remaining,excluded};
+-}
+-async function freshBulkVLANInventory(confirmed=false){
+- const result=confirmed?await bulkVLANConfirmedRead<{rows:VLANRow[]}>('/api/vlans'):await configRequest<{rows:VLANRow[]}>('/api/vlans');
+- if(!Array.isArray(result.rows))throw Error('Cannot read a complete VLAN inventory; no VLANs were created.');
+- return result.rows;
+-}
+-function renderBulkVLANReview(){
+- const body=byId('bulk-vlan-plan');body.replaceChildren();
+- for(const row of bulkVLANPlan){const tr=document.createElement('tr');for(const value of [String(row.id),row.name,row.parent])tr.append(text('td',value));body.append(tr)}
+- const skipped=bulkVLANExcluded.map(row=>`${row.id}: ${row.reason}`).join('; ');
+- put('bulk-vlan-excluded',skipped?`Excluded ${bulkVLANExcluded.length} existing VLAN(s): ${skipped}.`:'No existing VLAN IDs to exclude.');
+- put('bulk-vlan-summary',`${bulkVLANPlan.length} new VLAN(s) to create; ${bulkVLANExcluded.length} excluded.`);
+- (byId('bulk-vlan-confirm') as HTMLButtonElement).disabled=!bulkVLANPlan.length;
+- return skipped;
+-}
+-async function reviewBulkVLANs(event:Event){
+- event.preventDefault();if(vlanBusy)return;bulkVLANPlan=[];bulkVLANExcluded=[];
+- try{
+-  const ids=parseBulkVLANIDs(bulkVLANField('ids').value),parent=bulkVLANField('parent').value;
+-  if(!parent)throw Error('Choose a parent interface.');
+-  if(vlanEditingOld)throw Error('Finish the existing VLAN edit or click Add another VLAN before a bulk add.');
+-  const requested=ids.map(id=>({id,name:'VLAN'+id,label:'VLAN'+id,parent}));
+-  vlanBusy=true;(byId('bulk-vlan-review') as HTMLButtonElement).disabled=true;
+-  const filtered=excludeExistingBulkVLANs(requested,await freshBulkVLANInventory());
+-  const plan=filtered.remaining;bulkVLANExcluded=filtered.excluded;
+-  for(let i=0;i<plan.length;i++){
+-   put('bulk-vlan-status',`Checking ${i+1} of ${plan.length}…`);
+-   await configRequest<VLANPlan>('/api/vlans/preview',plan[i]);
+-  }
+-  bulkVLANPlan=plan;const skipped=renderBulkVLANReview();
+-  put('bulk-vlan-status',`${plan.length} new VLAN(s) ready.${skipped?' Excluded existing: '+skipped+'.':''}`);
+-  put('bulk-vlan-apply-status','');bulkVLANDialog.showModal();
+- }catch(error){put('bulk-vlan-status',(error as Error).message)}
+- finally{vlanBusy=false;(byId('bulk-vlan-review') as HTMLButtonElement).disabled=false}
+-}
+-// This bounded read is part of an explicitly confirmed write, not background monitoring.
+-async function bulkVLANConfirmedRead<T>(path:string,body?:unknown):Promise<T>{
+- if(!vlanBusy||!(path==='/api/vlans'&&body===undefined||path==='/api/vlans/preview'&&body!==undefined))throw Error('Invalid confirmed VLAN operation');
+- const {response,data}=await dashboardRequest<T&{error?:string;fields?:Record<string,string>}>(path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'},15000,false);
+- if(!response.ok)throw new ConfigError(data.error||`Request failed (${response.status})`,data.fields);
+- return data as T;
+-}
+-async function applyBulkVLANs(){
+- if(vlanBusy||!bulkVLANPlan.length)return;
+- const plan=bulkVLANPlan.map(row=>({...row}));bulkVLANPlan=[];vlanBusy=true;
+- let refreshedReview=false;
+- const done:number[]=[];for(const id of ['bulk-vlan-confirm','bulk-vlan-cancel','bulk-vlan-review'])(byId(id) as HTMLButtonElement).disabled=true;
+- try{
+-  const refreshed=excludeExistingBulkVLANs(plan,await freshBulkVLANInventory(true));
+-  if(refreshed.excluded.length){
+-   bulkVLANPlan=refreshed.remaining;bulkVLANExcluded.push(...refreshed.excluded);refreshedReview=true;renderBulkVLANReview();
+-   put('bulk-vlan-apply-status','The VLAN inventory changed. Newly existing VLANs were excluded. Review the remaining list and confirm again. No VLANs were created.');return;
+-  }
+-  for(const row of plan){
+-   put('bulk-vlan-apply-status',`Creating ${done.length+1} of ${plan.length}: ${row.name}…`);
+-   // Re-review immediately before each write: prior tokens may expire or be superseded.
+-   const reviewed=await bulkVLANConfirmedRead<VLANPlan>('/api/vlans/preview',row);
+-   await configRequest('/api/vlans/apply',{token:reviewed.token,confirm:true});done.push(row.id);
+-  }
+-  put('bulk-vlan-status',`Created ${done.length} VLANs: ${done.join(', ')}.`);bulkVLANDialog.close();
+- }catch(error){
+-  const message=`Stopped at ${plan[done.length]?.name||'the next VLAN'}. Confirmed created: ${done.length?done.join(', '):'none'}. ${(error as Error).message} Verify the interface list before retrying.`;
+-  put('bulk-vlan-status',message);put('bulk-vlan-apply-status',message);
+- }finally{
+-  vlanBusy=false;for(const id of ['bulk-vlan-cancel','bulk-vlan-review'])(byId(id) as HTMLButtonElement).disabled=false;
+-  (byId('bulk-vlan-confirm') as HTMLButtonElement).disabled=!refreshedReview||!bulkVLANPlan.length;
+-  if(dashboardCanCollect())await loadVLANs();
+- }
+-}
+-bulkVLANForm.addEventListener('submit',reviewBulkVLANs);
+-byId('bulk-vlan-confirm').addEventListener('click',()=>void applyBulkVLANs());
+-byId('bulk-vlan-cancel').addEventListener('click',()=>{if(!vlanBusy){bulkVLANPlan=[];bulkVLANDialog.close()}});
+-bulkVLANDialog.addEventListener('cancel',event=>{if(vlanBusy)event.preventDefault();else bulkVLANPlan=[]});
++type VLANRow={label?:string;name:string;id:number;parent:string;state:string;protocol:string;managed:boolean;admin_up?:boolean};
++type VLANPlan={token:string;message:string;edit?:boolean};
++function vlanDisplayName(v:VLANRow){return v.label||v.name}
++function interfaceDisplayName(name:string){const v=vlanRows.find(v=>v.name===name);return v&&v.label&&v.label!==name?`${v.label} (${name})`:name}
++let vlanEditingOld='';let vlanRows:VLANRow[]=[],ethernetNames:string[]=[],vlanLoading=false,vlanBusy=false,vlanPlan:VLANPlan|null=null;
++const vlanForm=byId('vlan-form') as HTMLFormElement,vlanDialog=byId('vlan-dialog') as HTMLDialogElement;
++function vlanField(key:string){return vlanForm.elements.namedItem(key) as HTMLInputElement|HTMLSelectElement}
++function updateVLANParents(nics?:NIC[]){if(nics){ethernetNames=nics.map(n=>n.name);interfaceNICs=nics;}renderInterfacePicker();renderPPPInterfaces();refreshAddressInterfaces();const select=vlanField('parent') as HTMLSelectElement,old=select.value;const names=[...new Set([...ethernetNames,...vlanRows.map(v=>v.name)])].sort();if(old&&!names.includes(old))names.push(old);select.replaceChildren(new Option('Choose an interface',''),...names.map(n=>new Option(interfaceDisplayName(n),n)));select.value=old;refreshBulkVLANParents()}
++async function loadVLANs(){if(vlanLoading)return;vlanLoading=true;try{const d=await configRequest<{rows:VLANRow[];csrf?:string}>('/api/vlans');if(d.csrf)csrf=d.csrf;vlanRows=d.rows||[];const rows=byId('vlan-rows');rows.replaceChildren();for(const v of [...vlanRows].sort((a,b)=>a.name.localeCompare(b.name))){const tr=document.createElement('tr');for(const value of [interfaceDisplayName(v.name),String(v.id),v.parent,v.state||'Unknown',v.protocol,v.managed?'Yes':'No'])tr.append(text('td',value));const action=document.createElement('td'),detail=text('button','Details') as HTMLButtonElement;detail.type='button';detail.addEventListener('click',()=>{showTab('interfaces');interfacePicker.value=v.name;renderInterfaceDetails();byId('interface-hardware').replaceChildren()});const edit=text('button','Edit') as HTMLButtonElement;edit.type='button';edit.addEventListener('click',()=>{vlanEditingOld=v.name;vlanField('id').value=String(v.id);vlanField('name').value=vlanDisplayName(v);vlanField('interface_name').value=v.name;vlanField('parent').value=v.parent;put('vlan-review','Review VLAN edit');put('vlan-status','Editing '+vlanDisplayName(v)+'. A name-only edit keeps traffic running.');vlanField('name').focus()});action.append(detail,edit,interfaceTorchShortcut(v.name),resourceButton({kind:'vlan',name:v.name,enabled:!(v.admin_up??v.state==='up')}));if(v.managed)action.append(deleteButton({kind:'vlan',name:v.name}));edit.disabled=!v.managed;tr.append(action);tr.dataset.interface=v.name;rows.append(tr)}if(!vlanRows.length){const tr=document.createElement('tr'),td=text('td','No VLAN interfaces configured.');td.setAttribute('colspan','17');tr.append(td);rows.append(tr)}updateVLANParents();renderVLANMetrics()}catch(e){if(dashboardIsPause(e))return;put('vlan-status','Could not refresh VLANs: '+(e as Error).message)}finally{vlanLoading=false}}
++function vlanError(e:unknown){const error=e as ConfigError;put('vlan-status',error.message||String(e));for(const [key,message] of Object.entries(error.fields||{})){const field=key==='label'?'name':key==='name'?'interface_name':key;vlanField(field).setAttribute('aria-invalid','true');put('vlan-status',message);vlanField(field).focus();break}}
++vlanForm.addEventListener('submit',async e=>{e.preventDefault();if(vlanBusy)return;vlanBusy=true;(byId('vlan-review') as HTMLButtonElement).disabled=true;for(const key of ['id','name','interface_name','parent'])vlanField(key).removeAttribute('aria-invalid');try{vlanPlan=await configRequest<VLANPlan>(vlanEditingOld?'/api/vlans/edit/preview':'/api/vlans/preview',{...(vlanEditingOld?{old_name:vlanEditingOld}:{}),id:Number(vlanField('id').value),name:vlanField('interface_name').value.trim(),label:vlanField('name').value,parent:vlanField('parent').value});vlanPlan.edit=!!vlanEditingOld;put('vlan-confirm',vlanPlan.edit?'Confirm VLAN edit':'Confirm add');put('vlan-plan',vlanPlan.message);put('vlan-apply-status','');vlanDialog.showModal()}catch(e){if(dashboardIsPause(e))return;vlanError(e)}finally{vlanBusy=false;(byId('vlan-review') as HTMLButtonElement).disabled=false}});
++byId('vlan-cancel').addEventListener('click',()=>{vlanDialog.close();vlanPlan=null});vlanDialog.addEventListener('cancel',e=>{if(vlanBusy)e.preventDefault();else vlanPlan=null});
++byId('vlan-confirm').addEventListener('click',async()=>{if(vlanBusy||!vlanPlan)return;vlanBusy=true;for(const id of ['vlan-confirm','vlan-cancel'])(byId(id) as HTMLButtonElement).disabled=true;try{const d=await configRequest<{message:string}>(vlanPlan.edit?'/api/vlans/edit/apply':'/api/vlans/apply',{token:vlanPlan.token,confirm:true});vlanDialog.close();if(vlanPlan.edit)vlanEditingOld=vlanPlan.name;vlanPlan=null;put('vlan-status',d.message);await loadVLANs()}catch(e){if(dashboardIsPause(e))return;put('vlan-apply-status',(e as Error).message);vlanPlan=null;(byId('vlan-confirm') as HTMLButtonElement).disabled=true}finally{vlanBusy=false;(byId('vlan-cancel') as HTMLButtonElement).disabled=false;if(vlanPlan)(byId('vlan-confirm') as HTMLButtonElement).disabled=false}});
++vlanDialog.addEventListener('close',()=>{(byId('vlan-confirm') as HTMLButtonElement).disabled=false});
++
++
++
++// New VLANs receive a predictable system name; explicit names and edits are preserved.
++let vlanAutomaticInterface='';
++function fillNewVLANInterface(){
++ if(vlanEditingOld)return;
++ const id=vlanField('id').value.trim(),field=vlanField('interface_name');
++ const automatic=/^\d+$/.test(id)&&Number(id)>=1&&Number(id)<=4094?'VLAN'+Number(id):'';
++ if(!field.value||field.value===vlanAutomaticInterface)field.value=automatic;
++ vlanAutomaticInterface=automatic;
++}
++vlanField('id').addEventListener('input',fillNewVLANInterface);
++
++function parseBulkVLANIDs(value:string):number[]{
++ const entries=value.trim().split(/[\s,]+/).filter(Boolean),ids=new Set<number>();
++ if(!entries.length)throw Error('Enter VLAN IDs or ranges.');
++ for(const entry of entries){
++  const match=entry.match(/^(\d+)(?:-(\d+))?$/);
++  if(!match)throw Error('Use IDs or ranges such as 100,102,200-210.');
++  const first=Number(match[1]),last=Number(match[2]||match[1]);
++  if(first<1||last>4094||last<first)throw Error('VLAN IDs must be 1–4094, with ranges in ascending order.');
++  if(last-first>=256)throw Error('Add at most 256 VLANs per batch.');
++  for(let id=first;id<=last;id++){ids.add(id);if(ids.size>256)throw Error('Add at most 256 VLANs per batch.')}
++ }
++ return [...ids].sort((a,b)=>a-b);
++}
++type BulkVLANItem={id:number;name:string;label:string;parent:string};
++const bulkVLANForm=byId('bulk-vlan-form') as HTMLFormElement,bulkVLANDialog=byId('bulk-vlan-dialog') as HTMLDialogElement;
++let bulkVLANPlan:BulkVLANItem[]=[];
++function bulkVLANField(key:string){return bulkVLANForm.elements.namedItem(key) as HTMLInputElement|HTMLSelectElement}
++function refreshBulkVLANParents(){const picker=bulkVLANField('parent') as HTMLSelectElement,old=picker.value;picker.replaceChildren(...Array.from((vlanField('parent') as HTMLSelectElement).options).map(o=>new Option(o.text,o.value)));picker.value=old}
++type BulkVLANExcluded={id:number;reason:string};
++let bulkVLANExcluded:BulkVLANExcluded[]=[];
++function excludeExistingBulkVLANs(plan:BulkVLANItem[],existing:VLANRow[]){
++ const remaining:BulkVLANItem[]=[],excluded:BulkVLANExcluded[]=[];
++ for(const item of plan){
++  const duplicate=existing.find(v=>v.id===item.id&&v.parent===item.parent&&v.protocol==='802.1Q');
++  const collision=existing.find(v=>v.name===item.name);
++  if(duplicate)excluded.push({id:item.id,reason:`Already exists on ${item.parent} as ${duplicate.name}`});
++  else if(collision)excluded.push({id:item.id,reason:`Interface ${item.name} already exists on ${collision.parent}`});
++  else remaining.push(item);
++ }
++ return {remaining,excluded};
++}
++async function freshBulkVLANInventory(confirmed=false){
++ const result=confirmed?await bulkVLANConfirmedRead<{rows:VLANRow[]}>('/api/vlans'):await configRequest<{rows:VLANRow[]}>('/api/vlans');
++ if(!Array.isArray(result.rows))throw Error('Cannot read a complete VLAN inventory; no VLANs were created.');
++ return result.rows;
++}
++function renderBulkVLANReview(){
++ const body=byId('bulk-vlan-plan');body.replaceChildren();
++ for(const row of bulkVLANPlan){const tr=document.createElement('tr');for(const value of [String(row.id),row.name,row.parent])tr.append(text('td',value));body.append(tr)}
++ const skipped=bulkVLANExcluded.map(row=>`${row.id}: ${row.reason}`).join('; ');
++ put('bulk-vlan-excluded',skipped?`Excluded ${bulkVLANExcluded.length} existing VLAN(s): ${skipped}.`:'No existing VLAN IDs to exclude.');
++ put('bulk-vlan-summary',`${bulkVLANPlan.length} new VLAN(s) to create; ${bulkVLANExcluded.length} excluded.`);
++ (byId('bulk-vlan-confirm') as HTMLButtonElement).disabled=!bulkVLANPlan.length;
++ return skipped;
++}
++async function reviewBulkVLANs(event:Event){
++ event.preventDefault();if(vlanBusy)return;bulkVLANPlan=[];bulkVLANExcluded=[];
++ try{
++  const ids=parseBulkVLANIDs(bulkVLANField('ids').value),parent=bulkVLANField('parent').value;
++  if(!parent)throw Error('Choose a parent interface.');
++  if(vlanEditingOld)throw Error('Finish the existing VLAN edit or click Add another VLAN before a bulk add.');
++  const requested=ids.map(id=>({id,name:'VLAN'+id,label:'VLAN'+id,parent}));
++  vlanBusy=true;(byId('bulk-vlan-review') as HTMLButtonElement).disabled=true;
++  const filtered=excludeExistingBulkVLANs(requested,await freshBulkVLANInventory());
++  const plan=filtered.remaining;bulkVLANExcluded=filtered.excluded;
++  for(let i=0;i<plan.length;i++){
++   put('bulk-vlan-status',`Checking ${i+1} of ${plan.length}…`);
++   await configRequest<VLANPlan>('/api/vlans/preview',plan[i]);
++  }
++  bulkVLANPlan=plan;const skipped=renderBulkVLANReview();
++  put('bulk-vlan-status',`${plan.length} new VLAN(s) ready.${skipped?' Excluded existing: '+skipped+'.':''}`);
++  put('bulk-vlan-apply-status','');bulkVLANDialog.showModal();
++ }catch(error){put('bulk-vlan-status',(error as Error).message)}
++ finally{vlanBusy=false;(byId('bulk-vlan-review') as HTMLButtonElement).disabled=false}
++}
++// This bounded read is part of an explicitly confirmed write, not background monitoring.
++async function bulkVLANConfirmedRead<T>(path:string,body?:unknown):Promise<T>{
++ if(!vlanBusy||!(path==='/api/vlans'&&body===undefined||path==='/api/vlans/preview'&&body!==undefined))throw Error('Invalid confirmed VLAN operation');
++ const {response,data}=await dashboardRequest<T&{error?:string;fields?:Record<string,string>}>(path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'},15000,false);
++ if(!response.ok)throw new ConfigError(data.error||`Request failed (${response.status})`,data.fields);
++ return data as T;
++}
++async function applyBulkVLANs(){
++ if(vlanBusy||!bulkVLANPlan.length)return;
++ const plan=bulkVLANPlan.map(row=>({...row}));bulkVLANPlan=[];vlanBusy=true;
++ let refreshedReview=false;
++ const done:number[]=[];for(const id of ['bulk-vlan-confirm','bulk-vlan-cancel','bulk-vlan-review'])(byId(id) as HTMLButtonElement).disabled=true;
++ try{
++  const refreshed=excludeExistingBulkVLANs(plan,await freshBulkVLANInventory(true));
++  if(refreshed.excluded.length){
++   bulkVLANPlan=refreshed.remaining;bulkVLANExcluded.push(...refreshed.excluded);refreshedReview=true;renderBulkVLANReview();
++   put('bulk-vlan-apply-status','The VLAN inventory changed. Newly existing VLANs were excluded. Review the remaining list and confirm again. No VLANs were created.');return;
++  }
++  for(const row of plan){
++   put('bulk-vlan-apply-status',`Creating ${done.length+1} of ${plan.length}: ${row.name}…`);
++   // Re-review immediately before each write: prior tokens may expire or be superseded.
++   const reviewed=await bulkVLANConfirmedRead<VLANPlan>('/api/vlans/preview',row);
++   await configRequest('/api/vlans/apply',{token:reviewed.token,confirm:true});done.push(row.id);
++  }
++  put('bulk-vlan-status',`Created ${done.length} VLANs: ${done.join(', ')}.`);bulkVLANDialog.close();
++ }catch(error){
++  const message=`Stopped at ${plan[done.length]?.name||'the next VLAN'}. Confirmed created: ${done.length?done.join(', '):'none'}. ${(error as Error).message} Verify the interface list before retrying.`;
++  put('bulk-vlan-status',message);put('bulk-vlan-apply-status',message);
++ }finally{
++  vlanBusy=false;for(const id of ['bulk-vlan-cancel','bulk-vlan-review'])(byId(id) as HTMLButtonElement).disabled=false;
++  (byId('bulk-vlan-confirm') as HTMLButtonElement).disabled=!refreshedReview||!bulkVLANPlan.length;
++  if(dashboardCanCollect())await loadVLANs();
++ }
++}
++bulkVLANForm.addEventListener('submit',reviewBulkVLANs);
++byId('bulk-vlan-confirm').addEventListener('click',()=>void applyBulkVLANs());
++byId('bulk-vlan-cancel').addEventListener('click',()=>{if(!vlanBusy){bulkVLANPlan=[];bulkVLANDialog.close()}});
++bulkVLANDialog.addEventListener('cancel',event=>{if(vlanBusy)event.preventDefault();else bulkVLANPlan=[]});
+--- a/build-frontend.mjs
++++ b/build-frontend.mjs
+@@ -1,4 +1,4 @@
+ import {stripTypeScriptTypes} from 'node:module';
+ import {readFileSync,writeFileSync} from 'node:fs';
+-const source=['dashboard_visibility.ts','app.ts','overview_sessions.ts','subscriber_pagination.ts','navigation.ts','settings.ts','vlans.ts','interfaces.ts','pppoe.ts','ip_pool_usage.ts','ip.ts','ppp_defaults.ts','network_edit.ts','ppp_options.ts','subscriber_shapers.ts','shaper.ts','qos.ts','qos_traffic.ts','qos_table.ts','tuning_cpu_usage.ts','tuning_bursts.ts','tuning_bursts_batch.ts','tuning.ts','cpu_list.ts','tuning_processing.ts','tuning_sort.ts','resource_control.ts','radius_flow_controls.ts','radius_services.ts','destination_groups.ts','compact.ts','sidebar.ts','resources.ts','subscriber_actions.ts','subscriber_torch.ts','subscriber_ping.ts','ppp_bulk.ts','wireos.ts','updates.ts'].map(name=>readFileSync(new URL(name,import.meta.url),'utf8')).join('\n')+'\nstartTuningTableSorting();\nstartTuningBurstControls();\nstartDashboardVisibility();\n';
++const source=['dashboard_visibility.ts','app.ts','overview_sessions.ts','subscriber_pagination.ts','navigation.ts','settings.ts','vlans.ts','interfaces.ts','pppoe.ts','ip_pool_usage.ts','ip.ts','ppp_defaults.ts','network_edit.ts','ppp_options.ts','subscriber_shapers.ts','shaper.ts','qos.ts','qos_traffic.ts','qos_table.ts','tuning_cpu_usage.ts','tuning_bursts.ts','tuning_bursts_batch.ts','tuning.ts','cpu_list.ts','tuning_processing.ts','tuning_sort.ts','resource_control.ts','radius_flow_controls.ts','radius_services.ts','destination_groups.ts','compact.ts','sidebar.ts','resources.ts','subscriber_actions.ts','subscriber_torch.ts','subscriber_ping.ts','ppp_bulk.ts','wireos.ts','updates.ts','nas.ts'].map(name=>readFileSync(new URL(name,import.meta.url),'utf8')).join('\n')+'\nstartTuningTableSorting();\nstartTuningBurstControls();\nstartDashboardVisibility();\n';
+ writeFileSync(new URL('web/app.js',import.meta.url),stripTypeScriptTypes(source,{mode:'strip'}));
+--- a/web/app.js
++++ b/web/app.js
+@@ -51,6 +51,7 @@
+  }
+ }
+ function dashboardStopCollection(){
++ if(typeof pauseNASConfiguration==='function')pauseNASConfiguration();
+  if(typeof pauseUpdates==='function')pauseUpdates();window.dispatchEvent(new Event("isp-torch-stop"));
+  if(typeof pauseQOSGroups==='function')pauseQOSGroups();
+  if(typeof pauseASNRefresh==='function')pauseASNRefresh();
+@@ -465,12 +466,13 @@
+ const sidebarKeys=[...sidebarNavigationKeys,'interfaces'];
+ let selectedDashboardTab='overview';
+ function showTab(name       ){
++ if(name!=='nas'&&typeof pauseNASConfiguration==='function')pauseNASConfiguration();
+  if(name!=='updates')pauseUpdates();
+  if(name!=='torch')closeInterfaceTorch();
+  if(!sidebarKeys.includes(name))name='overview';if(name!==selectedDashboardTab){dashboardTabEpoch++;dashboardTabController.abort(new DashboardPausedError());dashboardTabController=new AbortController()}selectedDashboardTab=name;stopNetworkPolling();stopRadiusPolling();if(dashboardCanCollect()){startNetworkPolling();startRadiusPolling()}if(name!=='asn_refresh'&&typeof pauseASNRefresh==='function')pauseASNRefresh();if(name!=='active_users'){closeSubscriberAction();stopSubscriberMetrics()}if(name!=='qos_groups'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();if(name!=='qos_groups'&&typeof pauseQOSGroups==='function')pauseQOSGroups();
+  try{localStorage.setItem('gateway-active-tab',name)}catch{}
+  for(const key of sidebarKeys){const active=key===name;byId(key+'-tab').setAttribute('aria-selected',String(active));byId(key+'-tab').setAttribute('tabindex',active?'0':'-1');byId(key+'-panel').hidden=!active}
+- byId('setup-panel').hidden=name==='qos_groups'||(['updates','overview','active_users','ethernet','vlan_manager','interfaces','pppoe','ip','routes','qos','tuning','radius_attributes','wireos','asn_refresh','torch'].includes(name)||name==='client_firewall');
++ byId('setup-panel').hidden=name==='qos_groups'||(['nas','updates','overview','active_users','ethernet','vlan_manager','interfaces','pppoe','ip','routes','qos','tuning','radius_attributes','wireos','asn_refresh','torch'].includes(name)||name==='client_firewall');
+  const more=document.querySelector                    ('#sidebar-more');if(more){const active=more.contains(byId(name+'-tab'));more.open=active;more.dataset.active=String(active)}
+  const item=settingsNavigation.find(v=>v.key===name);
+  if(item){put('setup-title',item.title);put('setup-description',item.description)}
+@@ -488,6 +490,7 @@
+  else if(name==='qos_groups'){if(full||!qosGroupCatalog)work.push(loadQOSGroups())}
+  else if(name==='radius_attributes')work.push(loadRadiusServices(),loadDestinationMode());
+  else if(name==='asn_refresh'){if(full||!asnRefreshView)work.push(loadASNRefresh());else scheduleASNRefreshStatus()}
++ else if(name==='nas')work.push(loadNASConfiguration());
+  else if(name==='updates')work.push(loadUpdates());
+  else if(name==='wireos')work.push(loadWireOS());
+  else if(name==='torch')work.push(openInterfaceTorch());
+@@ -730,7 +733,7 @@
+  if(!pppReady||!Number.isInteger(id)||id<0||id>pppServerCapacity||(id>0&&!pppView.servers.some(server=>server.id===id)))throw Error('Choose a saved PPPoE server. Reload the PPPoE tab and try Review again.');
+  return {id,path:id?'/api/pppoe/preview':'/api/pppoe/preview-all',body:id?{id}:{}};
+ }
+-async function reviewPPPServer(value        ){if(pppBusy)return;pppPlan=null;(byId('pppoe-confirm')                     ).disabled=true;try{const {id,path,body}=pppReviewRequest(value);pppSelectedServer=id;pppSetBusy(true);pppPlan=await configRequest         (path,body);pppPlan.all=!id;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review shared activation');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this restarts all enabled servers and disconnects their sessions.');put('pppoe-confirm',id?'Activate server':'Activate shared settings');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack')                    ).checked=false;(byId('pppoe-confirm')                     ).disabled=true;pppDialog.showModal()}catch(e){if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
++async function reviewPPPServer(value,canOpen=()=>true){if(pppBusy)return;pppPlan=null;(byId('pppoe-confirm')                     ).disabled=true;try{const {id,path,body}=pppReviewRequest(value);pppSelectedServer=id;pppSetBusy(true);pppPlan=await configRequest(path,body);if(!canOpen()){pppPlan=null;return}pppPlan.all=!id;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review shared activation');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this restarts all enabled servers and disconnects their sessions.');put('pppoe-confirm',id?'Activate server':'Activate shared settings');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack')                    ).checked=false;(byId('pppoe-confirm')                     ).disabled=true;pppDialog.showModal()}catch(e){if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
+ byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm')                     ).disabled=!(byId('pppoe-ack')                    ).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
+ byId('pppoe-confirm').addEventListener('click',async()=>{if(pppBusy||!pppPlan)return;pppSetBusy(true);(byId('pppoe-confirm')                     ).disabled=true;(byId('pppoe-cancel')                     ).disabled=true;try{pppView=await configRequest         (pppPlan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:pppPlan.token,confirm:true});pppDialog.close();pppPlan=null;renderPPPView();put('pppoe-status','Saved settings activated. Test subscriber login, accounting and upstream connectivity.')}catch(e){pppPlan=null;put('pppoe-apply-status',(e         ).message)}finally{pppSetBusy(false);(byId('pppoe-cancel')                     ).disabled=false}});
+ async function checkPPPServer(id       ){if(pppBusy)return;pppSelectedServer=id;pppSetBusy(true);try{const d=await configRequest                               ('/api/pppoe/status',{id});byId('pppoe-live-status').hidden=false;put('pppoe-live-status',(pppView.servers.find(s=>s.id===id)?.name||'Server')+'\n'+d.stats)}catch(e){pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
+@@ -2534,6 +2537,64 @@
+ byId('updates-connect-form').addEventListener('submit',event=>{event.preventDefault();const input=byId('updates-token')                    ;const token=input.value.trim();input.value='';if(token)void startUpdateJob('connect',{token})});
+ document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseUpdates();else if(updatesVisible())void loadUpdates()});
+ 
++// Shared RADIUS identity editor. No timer: reads belong to the visible NAS page.
++const nasForm=byId('nas-form')                   ;
++const nasIP=byId('nas-ip')                    ,nasID=byId('nas-id')                    ;
++let nasView             =null,nasDirty=false,nasBusy=false,nasGeneration=0;
++let nasController                     =null;
++function nasStatus(text       ){put('nas-status',text)}
++function nasControls(){
++ const available=!!nasView?.shared_saved;
++ nasIP.disabled=nasID.disabled=!available||nasBusy;
++ (byId('nas-save')                     ).disabled=!available||nasBusy||!nasDirty;
++ (byId('nas-review')                     ).disabled=!available||nasBusy||nasDirty;
++ (byId('nas-reload')                     ).disabled=nasBusy;
++}
++function pauseNASConfiguration(){nasGeneration++;nasController?.abort();nasController=null}
++async function loadNASConfiguration(){
++ if(selectedDashboardTab!=='nas'||!dashboardCanCollect()||nasBusy||nasDirty)return;
++ pauseNASConfiguration();const generation=nasGeneration,controller=new AbortController();nasController=controller;
++ try{
++  const view=await configRequest         ('/api/pppoe',undefined,controller.signal);
++  if(generation!==nasGeneration||selectedDashboardTab!=='nas'||nasDirty)return;
++  nasView=view;if(view.csrf)csrf=view.csrf;
++  nasIP.value=view.common?.nas_ip||'';nasID.value=view.common?.nas_id||'';
++  nasStatus(view.shared_saved?`Shared identity draft · ${view.servers.length} PPPoE servers. Save, then review activation.`:'Configure shared RADIUS settings in PPPoE first. Independent server settings are protected.');
++  nasControls();
++ }catch(error){if(!controller.signal.aborted&&!dashboardIsPause(error)&&generation===nasGeneration)nasStatus((error         ).message)}
++ finally{if(nasController===controller)nasController=null}
++}
++nasForm.addEventListener('input',()=>{nasDirty=true;nasStatus('Unsaved identity changes.');nasControls()});
++byId('nas-reload').addEventListener('click',()=>{if(nasBusy)return;nasDirty=false;nasView=null;nasControls();void loadNASConfiguration()});
++nasForm.addEventListener('submit',async event=>{
++ event.preventDefault();if(nasBusy||!nasDirty||!nasView?.shared_saved||!nasView.common||!nasForm.reportValidity())return;
++ if(pppBusy||pppOptionBusy||pppOptionDirty){nasStatus('Finish or discard the pending PPPoE settings edit first.');return}
++ const options={...nasView.common,nas_ip:nasIP.value.trim(),nas_id:nasID.value.trim()};
++ delete options.secret;delete options.coa_secret;
++ nasBusy=true;pauseNASConfiguration();nasControls();
++ try{
++  const view=await configRequest         ('/api/pppoe/save-options',{revision:nasView.revision,options});
++  nasView=view;nasDirty=false;nasIP.value=view.common?.nas_ip||'';nasID.value=view.common?.nas_id||'';
++  if(view.csrf)csrf=view.csrf;
++  nasStatus('Identity draft saved. Running PPPoE settings are unchanged. Review activation separately.');
++ }catch(error){nasStatus((error         ).message)}finally{nasBusy=false;nasControls()}
++});
++byId('nas-review').addEventListener('click',async()=>{
++ if(nasBusy||nasDirty||!nasView?.shared_saved)return;
++ if(pppBusy||pppOptionBusy||pppOptionDirty){nasStatus('Finish or discard the pending PPPoE settings edit first.');return}
++ nasBusy=true;nasControls();
++ try{
++  const view=await configRequest         ('/api/pppoe');
++  if(selectedDashboardTab!=='nas'||!dashboardCanCollect())return;
++  if(view.revision!==nasView.revision)throw Error('Shared settings changed. Reload NAS Configuration and review again.');
++  pppView=view;pppReady=true;await reviewPPPServer(0,()=>selectedDashboardTab==='nas'&&dashboardCanCollect());
++  if(pppPlan){nasStatus('Review all pending shared/server changes carefully. Activation may restart enabled PPPoE servers.');
++   const warning=document.createElement('li');warning.textContent='NAS identity must match the RADIUS NAS registration. This action does not update the RADIUS server or NetFlow exporter source.';byId('pppoe-changes').append(warning);
++  }else nasStatus(byId('pppoe-status').textContent||'Unable to prepare activation review.');
++ }catch(error){if(!dashboardIsPause(error))nasStatus((error         ).message)}finally{nasBusy=false;nasControls()}
++});
++nasControls();
++
+ startDashboardVisibility();
+ 
+ // Group catalog reads share the visible tab's existing request cancellation.
+--- a/web/index.html
++++ b/web/index.html
+@@ -1,7 +1,7 @@
+ <!doctype html>
+ <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FIBER net lb · PPPoE Server</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+ <body><header><div class="header-brand"><button type="button" id="sidebar-toggle" aria-label="Show navigation" aria-controls="console-sidebar" aria-expanded="false"><span aria-hidden="true">☰</span></button><a href="/" class="brand">FIBER net lb<span>PPPoE Server</span></a></div><div class="header-telemetry"><div class="header-session-count" title="Connected PPPoE sessions"><span>Sessions</span><strong id="header-connected-sessions">—</strong></div></div><span class="badge" id="deployment-badge" role="status">Connecting</span></header>
+-<div class="console-shell"><div id="sidebar-edge" aria-hidden="true"></div><aside id="console-sidebar" inert class="sidebar" aria-label="Dashboard navigation"><div class="sidebar-nav"><div class="sidebar-heading"><span class="sidebar-monogram" aria-hidden="true">F</span><div>FIBER net lb<small>PPPoE Server</small></div></div><nav class="tabs" role="tablist" aria-orientation="vertical" aria-label="PPPoE Server"><button id="overview-tab" role="tab" aria-selected="true" aria-controls="overview-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>Overview</span></button><button id="active_users-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="active_users-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/></svg><span>Online Users</span></button><button id="ethernet-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="ethernet-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12v12l-4 5h-4l-4-5Z M9 3v5m3-5v5m3-5v5m-5 12v2m4-2v2"/></svg><span>Ethernet</span></button><button id="vlan_manager-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vlan_manager-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg><span>VLAN</span></button><button id="pppoe-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pppoe-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v4m8-4v4M6 7h12v4a6 6 0 0 1-12 0Zm6 10v4"/></svg><span>PPPoE</span></button><button id="ip-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="ip-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 10h4m-4 4h2m6-4h2m-2 4h2"/></svg><span>IP</span></button><button id="torch-tab" role="tab" aria-selected="false" aria-controls="torch-panel"><span>Torch</span></button><button type="button" id="wireos-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wireos-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M3 8h18m-4-4 4 4-4 4M21 16H3m4-4-4 4 4 4"/></svg><span>WireOS Routing</span></button><button id="routes-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="routes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3v12a4 4 0 0 0 4 4h10m-4-4 4 4-4 4M5 11h10a4 4 0 0 0 4-4V3"/></svg><span>Routes</span></button><button type="button" role="tab" id="client_firewall-tab" aria-controls="client_firewall-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7Z"/></svg><span>Firewall</span></button><button type="button" role="tab" id="qos-tab" aria-controls="qos-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 17 5-5 4 3 8-10m-5 0h5v5"/></svg><span>Unlimited Traffic</span></button><button id="radius_attributes-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="radius_attributes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>RADIUS Attributes</span></button><button id="qos_groups-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="qos_groups-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><rect x="3" y="10" width="18" height="4" rx="1"/><rect x="3" y="16" width="18" height="4" rx="1"/></svg><span>RADIUS Attributes Group</span></button><button type="button" role="tab" id="asn_refresh-tab" aria-controls="asn_refresh-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-2l2 3M4 16l2 3a7 7 0 0 0 12-2"/></svg><span>ASN Refresh</span></button><button type="button" role="tab" id="tuning-tab" aria-controls="tuning-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8v8m-4-4h8M9 3h6l1 3 3 1 2 5-2 5-3 1-1 3H9l-1-3-3-1-2-5 2-5 3-1Z"/></svg><span>Server Tuning</span></button><button type="button" id="updates-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="updates-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg><span>Updates</span></button><details id="sidebar-more" class="sidebar-more"><summary><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg><span>More</span></summary><div class="sidebar-more-items" role="group" aria-label="More pages"><button id="access-tab" role="tab" aria-label="Dashboard access" tabindex="-1" aria-selected="false" aria-controls="access-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg><span>Access</span></button><button id="admin_networks-tab" role="tab" aria-label="Administrator networks" tabindex="-1" aria-selected="false" aria-controls="admin_networks-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7Z m-4 9 3 3 5-6"/></svg><span>Admin IPs</span></button><button id="domain-tab" role="tab" aria-label="Dashboard domain" tabindex="-1" aria-selected="false" aria-controls="domain-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>Domain</span></button><button id="notes-tab" role="tab" aria-label="Maintenance notes" tabindex="-1" aria-selected="false" aria-controls="notes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H5v18h14V8Zm0 0v5h5M8 12h8m-8 4h5"/></svg><span>Notes</span></button></div></details></nav><div class="sidebar-footer"><span class="sidebar-server-icon" aria-hidden="true">▤</span><div>Gateway<small>111.1.1.20</small></div><span class="sidebar-footer-tag">NAS</span></div></div></aside><main tabindex="-1"><section class="panel" id="network-pending-banner" hidden><h2>Network confirmation pending</h2><p id="network-pending-message"></p><a id="network-alternative-url" target="_blank" rel="noopener">Open another management address</a><div class="setup-actions"><button type="button" id="network-keep">Keep change</button><button type="button" id="network-rollback">Roll back</button></div></section><p id="control-status" role="status"></p>
++<div class="console-shell"><div id="sidebar-edge" aria-hidden="true"></div><aside id="console-sidebar" inert class="sidebar" aria-label="Dashboard navigation"><div class="sidebar-nav"><div class="sidebar-heading"><span class="sidebar-monogram" aria-hidden="true">F</span><div>FIBER net lb<small>PPPoE Server</small></div></div><nav class="tabs" role="tablist" aria-orientation="vertical" aria-label="PPPoE Server"><button id="overview-tab" role="tab" aria-selected="true" aria-controls="overview-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>Overview</span></button><button id="active_users-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="active_users-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/></svg><span>Online Users</span></button><button id="ethernet-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="ethernet-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12v12l-4 5h-4l-4-5Z M9 3v5m3-5v5m3-5v5m-5 12v2m4-2v2"/></svg><span>Ethernet</span></button><button id="vlan_manager-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vlan_manager-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg><span>VLAN</span></button><button id="pppoe-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pppoe-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v4m8-4v4M6 7h12v4a6 6 0 0 1-12 0Zm6 10v4"/></svg><span>PPPoE</span></button><button id="ip-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="ip-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 10h4m-4 4h2m6-4h2m-2 4h2"/></svg><span>IP</span></button><button id="torch-tab" role="tab" aria-selected="false" aria-controls="torch-panel"><span>Torch</span></button><button type="button" id="wireos-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="wireos-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M3 8h18m-4-4 4 4-4 4M21 16H3m4-4-4 4 4 4"/></svg><span>WireOS Routing</span></button><button id="routes-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="routes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3v12a4 4 0 0 0 4 4h10m-4-4 4 4-4 4M5 11h10a4 4 0 0 0 4-4V3"/></svg><span>Routes</span></button><button type="button" role="tab" id="client_firewall-tab" aria-controls="client_firewall-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7Z"/></svg><span>Firewall</span></button><button type="button" role="tab" id="qos-tab" aria-controls="qos-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 17 5-5 4 3 8-10m-5 0h5v5"/></svg><span>Unlimited Traffic</span></button><button id="nas-tab" role="tab" aria-controls="nas-panel" aria-selected="false" tabindex="-1">NAS Configuration</button><button id="radius_attributes-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="radius_attributes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>RADIUS Attributes</span></button><button id="qos_groups-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="qos_groups-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><rect x="3" y="10" width="18" height="4" rx="1"/><rect x="3" y="16" width="18" height="4" rx="1"/></svg><span>RADIUS Attributes Group</span></button><button type="button" role="tab" id="asn_refresh-tab" aria-controls="asn_refresh-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-2l2 3M4 16l2 3a7 7 0 0 0 12-2"/></svg><span>ASN Refresh</span></button><button type="button" role="tab" id="tuning-tab" aria-controls="tuning-panel" aria-selected="false" tabindex="-1"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8v8m-4-4h8M9 3h6l1 3 3 1 2 5-2 5-3 1-1 3H9l-1-3-3-1-2-5 2-5 3-1Z"/></svg><span>Server Tuning</span></button><button type="button" id="updates-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="updates-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg><span>Updates</span></button><details id="sidebar-more" class="sidebar-more"><summary><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg><span>More</span></summary><div class="sidebar-more-items" role="group" aria-label="More pages"><button id="access-tab" role="tab" aria-label="Dashboard access" tabindex="-1" aria-selected="false" aria-controls="access-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg><span>Access</span></button><button id="admin_networks-tab" role="tab" aria-label="Administrator networks" tabindex="-1" aria-selected="false" aria-controls="admin_networks-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 7v5c0 5 9 9 9 9s9-4 9-9V7Z m-4 9 3 3 5-6"/></svg><span>Admin IPs</span></button><button id="domain-tab" role="tab" aria-label="Dashboard domain" tabindex="-1" aria-selected="false" aria-controls="domain-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>Domain</span></button><button id="notes-tab" role="tab" aria-label="Maintenance notes" tabindex="-1" aria-selected="false" aria-controls="notes-panel"><svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H5v18h14V8Zm0 0v5h5M8 12h8m-8 4h5"/></svg><span>Notes</span></button></div></details></nav><div class="sidebar-footer"><span class="sidebar-server-icon" aria-hidden="true">▤</span><div>Gateway<small>111.1.1.20</small></div><span class="sidebar-footer-tag">NAS</span></div></div></aside><main tabindex="-1"><section class="panel" id="network-pending-banner" hidden><h2>Network confirmation pending</h2><p id="network-pending-message"></p><a id="network-alternative-url" target="_blank" rel="noopener">Open another management address</a><div class="setup-actions"><button type="button" id="network-keep">Keep change</button><button type="button" id="network-rollback">Roll back</button></div></section><p id="control-status" role="status"></p>
+ <section id="active_users-panel" role="tabpanel" aria-labelledby="active_users-tab" hidden><div class="section-title"><h1>Online Users <span id="sessions" class="subscriber-count" title="Total connected users" aria-label="Total connected users">—</span></h1></div><div id="active-users-subscribers"><div><section id="subscriber-view" class="panel subscriber-panel"><div class="subscriber-topbar"><h2 class="visually-hidden">Subscribers</h2><div class="subscriber-shaper-toolbar"><span>RADIUS limits</span><label class="subscriber-live-toggle"><input type="checkbox" id="subscriber-live">Live traffic · 2s</label><span id="subscriber-group-pending" hidden>Address / ASN mappings pending activation</span><details id="subscriber-columns"><summary>Columns</summary><div id="subscriber-column-options"></div></details><button type="button" id="subscriber-columns-all">Show all</button><button type="button" id="subscriber-reset-filters">Clear filters</button><span id="subscriber-live-status" role="status">Live traffic off</span></div><label class="subscriber-search">Search <input id="search" type="search" maxlength="128" placeholder="Username, IP or interface"></label><small id="session-status" hidden>Waiting</small></div><div class="subscriber-live-meters"><p id="subscriber-rate-legend" hidden class="subscriber-rate-legend" aria-label="Traffic colors"><span data-tone="normal">2–50% green</span><span data-tone="warning">Above 50–80% orange</span><span data-tone="high">Above 80% red</span><span>of configured limit · below 2% or unlimited: neutral</span></p></div><p id="subscriber-shaper-note" role="status" hidden>Checking applied shaping configuration…</p><div class="scroll subscriber-shaper-scroll" tabindex="0" aria-label="Subscriber shaping table"><table id="subscriber-shaper-table"><thead><tr><th scope="col" title="Subscriber">Subscriber</th><th scope="col" title="PPP interface">Interface</th><th scope="col" title="Subscriber address">Address</th><th scope="col" title="PPPoE client MAC">MAC address</th><th scope="col" title="Session state">State</th><th scope="col" title="Session uptime">Uptime</th><th scope="col" title="Shaping status">Shaper</th><th scope="col" title="PPP upload">Total upload</th><th scope="col" title="PPP download">Total download</th><th scope="col" title="QOS bypass download, excluded from VLAN rates">QOS</th><th scope="col" title="Unlimited group">Unlimited</th><th scope="col" title="Real group">Real</th><th scope="col" title="WhatsApp group">WhatsApp</th><th scope="col" title="FBCache group">FBCache</th><th scope="col" title="GGCache group">GGCache</th><th scope="col" title="Akamai group">Akamai</th><th scope="col" title="Media group">Media</th><th scope="col" title="Cache group">Cache</th><th scope="col" title="Online group">Online</th><th scope="col" data-action="true">Action<label class="subscriber-page-size">Rows<input type="number" id="subscriber-page-size" min="1" max="50" step="1" value="10" list="subscriber-page-size-options" aria-label="Rows per page"></label><datalist id="subscriber-page-size-options"><option value="10"></option><option value="25"></option><option value="50"></option></datalist></th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager"><button id="prev" disabled>Previous</button><span id="page">Page 1</span><button id="next" disabled>Next</button></div></section></div></div></section><section id="asn_refresh-panel" role="tabpanel" aria-labelledby="asn_refresh-tab" hidden>
+ <div class="section-title"><h1>ASN Refresh</h1><span id="asn-refresh-count">—</span></div>
+ <form id="asn-refresh-form" class="panel"><h2>Daily schedule</h2><div class="fields"><label class="check"><input type="checkbox" id="asn-refresh-enabled">Enabled</label><label>Time<input type="time" id="asn-refresh-time" value="03:00" required></label><label>Timezone<input id="asn-refresh-timezone" value="Asia/Beirut" list="asn-timezones" maxlength="64" required><datalist id="asn-timezones"><option value="Asia/Beirut"></option><option value="UTC"></option></datalist></label></div><p>Automatically refresh entered ASNs and update active groups and QOS prefixes. Previous prefixes stay on lookup failure.</p><div class="setup-actions"><button type="button" id="asn-refresh-review">Review &amp; apply schedule</button><button type="button" id="asn-refresh-now">Refresh now</button></div><p id="asn-refresh-message" role="status"></p></form>
+@@ -142,6 +142,12 @@
+  <div class="panel"><h2>Update history</h2><div class="scroll"><table><thead><tr><th scope="col">Time</th><th scope="col">Action</th><th scope="col">Release</th><th scope="col">Result</th></tr></thead><tbody id="updates-history"><tr><td colspan="4">No update history.</td></tr></tbody></table></div></div>
+ </section>
+ <dialog id="updates-dialog" aria-labelledby="updates-dialog-title"><h2 id="updates-dialog-title">Review software update</h2><ul id="updates-changes"></ul><p id="updates-review-error" role="alert" hidden></p><label class="check"><input type="checkbox" id="updates-reconnect" hidden><span id="updates-reconnect-label" hidden>I accept reconnecting affected PPPoE subscribers.</span></label><div class="setup-actions"><button type="button" id="updates-cancel">Cancel</button><button type="button" id="updates-confirm">Install update</button></div></dialog>
+-</main></div><dialog id="ip-address-dialog" aria-labelledby="ip-address-dialog-title"><h2 id="ip-address-dialog-title">Review address change</h2><ul id="ip-address-changes"></ul><p id="ip-address-apply-status" role="status"></p><div class="setup-actions"><button type="button" id="ip-address-cancel">Cancel</button><button type="button" id="ip-address-apply">Apply with rollback timer</button></div></dialog><dialog id="resource-dialog" aria-labelledby="resource-dialog-title"><h2 id="resource-dialog-title">Review change</h2><ul id="resource-changes"></ul><p id="resource-apply-status" role="status"></p><div class="setup-actions"><button type="button" id="resource-cancel">Cancel</button><button type="button" id="resource-apply">Confirm change</button></div></dialog></body></html>
++<section id="nas-panel" class="panel" role="tabpanel" aria-labelledby="nas-tab" hidden>
++<div class="section-title"><h2>NAS Configuration</h2><button type="button" id="nas-reload">Reload / discard edits</button></div>
++<form id="nas-form"><div class="nas-fields">
++<label for="nas-ip">RADIUS NAS IP<input id="nas-ip" name="nas_ip" type="text" inputmode="decimal" maxlength="15" required autocomplete="off" placeholder="192.168.20.2"></label>
++<label for="nas-id">NAS Identifier<input id="nas-id" name="nas_id" type="text" maxlength="64" pattern="[a-zA-Z0-9_.:\-]{1,64}" required autocomplete="off" placeholder="BNG-01"></label></div>
++<div class="nas-actions"><button type="submit" id="nas-save">Save draft</button><button type="button" id="nas-review">Review activation</button><span class="nas-help" tabindex="0" aria-label="NAS configuration help">!<span role="tooltip">The NAS IP must already be assigned to this BNG and match its RADIUS NAS registration. Saving changes only the shared draft. Review includes all pending PPPoE settings; activation may restart enabled servers. This page does not change interface addresses, external RADIUS records or the NetFlow exporter source.</span></span></div>
++<p id="nas-status" role="status" aria-live="polite">Open this page to load the shared RADIUS identity.</p></form></section></main></div><dialog id="ip-address-dialog" aria-labelledby="ip-address-dialog-title"><h2 id="ip-address-dialog-title">Review address change</h2><ul id="ip-address-changes"></ul><p id="ip-address-apply-status" role="status"></p><div class="setup-actions"><button type="button" id="ip-address-cancel">Cancel</button><button type="button" id="ip-address-apply">Apply with rollback timer</button></div></dialog><dialog id="resource-dialog" aria-labelledby="resource-dialog-title"><h2 id="resource-dialog-title">Review change</h2><ul id="resource-changes"></ul><p id="resource-apply-status" role="status"></p><div class="setup-actions"><button type="button" id="resource-cancel">Cancel</button><button type="button" id="resource-apply">Confirm change</button></div></dialog></body></html>
+ 
+ 
+--- a/web/style.css
++++ b/web/style.css
+@@ -791,3 +791,6 @@
+ body.bng-design-preview #console-sidebar .bng-sidebar-caption{color:#bcc3cd!important}
+ 
+ #updates-panel{max-width:1100px}#updates-panel .updates-summary{display:grid;grid-template-columns:100px minmax(0,1fr);gap:8px 16px;margin:14px 0}#updates-panel dt{color:var(--muted)}#updates-panel dd{margin:0;overflow-wrap:anywhere}#updates-panel .updates-connect{display:flex;align-items:end;flex-wrap:wrap;gap:12px;margin-top:14px}#updates-panel .updates-connect label{display:grid;gap:5px;flex:1 1 240px}#updates-panel .updates-connect small{flex-basis:100%}#updates-panel #updates-status{margin:12px 0}#updates-panel #updates-error,#updates-review-error{color:#b42318;padding:10px 0}#updates-panel .panel{margin-bottom:16px}#updates-dialog{width:min(620px,calc(100% - 32px));background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:24px}#updates-dialog::backdrop{background:#0007}#updates-dialog ul{padding-left:20px;margin:18px 0}#updates-dialog li{margin:9px 0;overflow-wrap:anywhere}#updates-dialog .setup-actions{margin-top:18px}#updates-panel input{min-width:0}#updates-panel a{color:var(--fg);text-underline-offset:3px}@media(max-width:550px){#updates-panel .updates-summary{grid-template-columns:80px minmax(0,1fr)}#updates-panel .updates-connect>*{width:100%}}
++
++/* NAS Configuration: compact identity-only editor. */
++#nas-panel .nas-fields{display:grid;grid-template-columns:repeat(2,minmax(0,320px));gap:12px;margin:12px 0}#nas-panel label{display:flex;flex-direction:column;gap:5px;color:var(--fg)}#nas-panel input{width:100%;min-width:0}#nas-panel .nas-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}#nas-status{margin-top:10px}#nas-panel .nas-help{position:relative;display:inline-flex;justify-content:center;align-items:center;border:1px solid var(--line);border-radius:50%;width:20px;height:20px;font-weight:700;cursor:help}#nas-panel .nas-help [role=tooltip]{display:none;position:absolute;left:0;top:25px;width:min(360px,70vw);padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--fg);z-index:30;font-weight:400;box-shadow:0 4px 18px #0002}#nas-panel .nas-help:hover [role=tooltip],#nas-panel .nas-help:focus [role=tooltip]{display:block}@media(max-width:650px){#nas-panel .nas-fields{grid-template-columns:1fr}}
+--- /dev/null
++++ b/nas.ts
+@@ -0,0 +1,57 @@
++// Shared RADIUS identity editor. No timer: reads belong to the visible NAS page.
++const nasForm=byId('nas-form') as HTMLFormElement;
++const nasIP=byId('nas-ip') as HTMLInputElement,nasID=byId('nas-id') as HTMLInputElement;
++let nasView:PPPView|null=null,nasDirty=false,nasBusy=false,nasGeneration=0;
++let nasController:AbortController|null=null;
++function nasStatus(text:string){put('nas-status',text)}
++function nasControls(){
++ const available=!!nasView?.shared_saved;
++ nasIP.disabled=nasID.disabled=!available||nasBusy;
++ (byId('nas-save') as HTMLButtonElement).disabled=!available||nasBusy||!nasDirty;
++ (byId('nas-review') as HTMLButtonElement).disabled=!available||nasBusy||nasDirty;
++ (byId('nas-reload') as HTMLButtonElement).disabled=nasBusy;
++}
++function pauseNASConfiguration(){nasGeneration++;nasController?.abort();nasController=null}
++async function loadNASConfiguration(){
++ if(selectedDashboardTab!=='nas'||!dashboardCanCollect()||nasBusy||nasDirty)return;
++ pauseNASConfiguration();const generation=nasGeneration,controller=new AbortController();nasController=controller;
++ try{
++  const view=await configRequest<PPPView>('/api/pppoe',undefined,controller.signal);
++  if(generation!==nasGeneration||selectedDashboardTab!=='nas'||nasDirty)return;
++  nasView=view;if(view.csrf)csrf=view.csrf;
++  nasIP.value=view.common?.nas_ip||'';nasID.value=view.common?.nas_id||'';
++  nasStatus(view.shared_saved?`Shared identity draft · ${view.servers.length} PPPoE servers. Save, then review activation.`:'Configure shared RADIUS settings in PPPoE first. Independent server settings are protected.');
++  nasControls();
++ }catch(error){if(!controller.signal.aborted&&!dashboardIsPause(error)&&generation===nasGeneration)nasStatus((error as Error).message)}
++ finally{if(nasController===controller)nasController=null}
++}
++nasForm.addEventListener('input',()=>{nasDirty=true;nasStatus('Unsaved identity changes.');nasControls()});
++byId('nas-reload').addEventListener('click',()=>{if(nasBusy)return;nasDirty=false;nasView=null;nasControls();void loadNASConfiguration()});
++nasForm.addEventListener('submit',async event=>{
++ event.preventDefault();if(nasBusy||!nasDirty||!nasView?.shared_saved||!nasView.common||!nasForm.reportValidity())return;
++ if(pppBusy||pppOptionBusy||pppOptionDirty){nasStatus('Finish or discard the pending PPPoE settings edit first.');return}
++ const options={...nasView.common,nas_ip:nasIP.value.trim(),nas_id:nasID.value.trim()};
++ delete options.secret;delete options.coa_secret;
++ nasBusy=true;pauseNASConfiguration();nasControls();
++ try{
++  const view=await configRequest<PPPView>('/api/pppoe/save-options',{revision:nasView.revision,options});
++  nasView=view;nasDirty=false;nasIP.value=view.common?.nas_ip||'';nasID.value=view.common?.nas_id||'';
++  if(view.csrf)csrf=view.csrf;
++  nasStatus('Identity draft saved. Running PPPoE settings are unchanged. Review activation separately.');
++ }catch(error){nasStatus((error as Error).message)}finally{nasBusy=false;nasControls()}
++});
++byId('nas-review').addEventListener('click',async()=>{
++ if(nasBusy||nasDirty||!nasView?.shared_saved)return;
++ if(pppBusy||pppOptionBusy||pppOptionDirty){nasStatus('Finish or discard the pending PPPoE settings edit first.');return}
++ nasBusy=true;nasControls();
++ try{
++  const view=await configRequest<PPPView>('/api/pppoe');
++  if(selectedDashboardTab!=='nas'||!dashboardCanCollect())return;
++  if(view.revision!==nasView.revision)throw Error('Shared settings changed. Reload NAS Configuration and review again.');
++  pppView=view;pppReady=true;await reviewPPPServer(0,()=>selectedDashboardTab==='nas'&&dashboardCanCollect());
++  if(pppPlan){nasStatus('Review all pending shared/server changes carefully. Activation may restart enabled PPPoE servers.');
++   const warning=document.createElement('li');warning.textContent='NAS identity must match the RADIUS NAS registration. This action does not update the RADIUS server or NetFlow exporter source.';byId('pppoe-changes').append(warning);
++  }else nasStatus(byId('pppoe-status').textContent||'Unable to prepare activation review.');
++ }catch(error){if(!dashboardIsPause(error))nasStatus((error as Error).message)}finally{nasBusy=false;nasControls()}
++});
++nasControls();
