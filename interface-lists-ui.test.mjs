@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {Script} from 'node:vm';
+const root=new URL('./src/',import.meta.url),read=n=>readFileSync(new URL(n,root),'utf8');
+const ts=read('interface_lists.ts'),app=read('web/app.js'),html=read('web/index.html');new Script(app);
+for(const id of ['interface_lists-tab','interface_lists-panel','ilist-editor','ilist-form','ilist-review','ilist-delete','ilist-rows','ilist-head','ilist-members-tab','ilist-lists-tab'])assert.equal(html.split('id="'+id+'"').length-1,1,id);
+assert(!/\b(setInterval|setTimeout|fetch|WebSocket)\s*\(/.test(ts));
+assert(ts.includes('controller.signal'));assert(ts.includes('generation!==iListGeneration'));
+assert(ts.includes('selectedDashboardTab!==\'interface_lists\''));
+assert(!ts.includes('innerHTML'));
+assert(read('settings.ts').includes("name==='interface_lists')work.push(loadInterfaceLists())"));
+assert(read('dashboard_visibility.ts').includes('pauseInterfaceLists();'));
+assert(read('dashboard_modes.ts').includes("key:'interface_lists',label:'Interface List'"));
+for(const route of ['/api/interface-lists','/api/interface-lists/save','/api/interface-lists/preview','/api/interface-lists/apply'])assert(read('config_web.go').includes('"'+route+'"'));
+assert(read('config_web.go').includes('if path == "/api/interface-lists" ||'));
+console.log('Interface List UI syntax, unique IDs, both navigation modes, visible-read cancellation, safe text rendering and protected route integration passed.');
