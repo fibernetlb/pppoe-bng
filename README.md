@@ -6,9 +6,9 @@ Public signed software releases for the PPPoE/BNG dashboard. No GitHub token is 
 
 The refreshed installation ISO includes an **Updates** sidebar tab. Use **Check for updates**, then **Review & install** to install a newer signed release. The tab shows progress and history; guarded rollback is available after a software update creates a backup.
 
-Current release: [v2026.12.13.7](https://github.com/fibernetlb/pppoe-bng/releases/tag/v2026.12.13.7), x86_64, kernel `6.8.0-149-generic`.
+Current release: [v2026.12.14.1](https://github.com/fibernetlb/pppoe-bng/releases/tag/v2026.12.14.1), x86_64, kernel `6.8.0-149-generic`.
 
-This release adds named Interface Lists and members with reviewed publication. See [INTERFACE-LISTS.md](INTERFACE-LISTS.md). It retains the [Normal/MikroTik sidebar selector](DASHBOARD-MODES.md), [remote-pool fixes](REMOTE-POOLS.md), [management-interface PPPoE support](PPPOE-MANAGEMENT.md), [module-loader repair](PPPOE-LOADER.md), [NAS Configuration](NAS-CONFIGURATION.md) and [VLAN editor repair](FIXES.md).
+This release combines all interface views under one Interfaces sidebar button, with internal Interface / Interface List / Ethernet / VLAN tabs and a compact live interface table. See [INTERFACES-WORKSPACE.md](INTERFACES-WORKSPACE.md). It includes [named lists and members](INTERFACE-LISTS.md) and all previous dashboard, pool, PPPoE, NAS and VLAN fixes.
 
 Fixes are distributed as immutable, versioned GitHub releases. Each compatible BNG can review and install the update independently. Publishing a release does not automatically update any server.
 
