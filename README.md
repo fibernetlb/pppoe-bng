@@ -1,33 +1,5 @@
-# PPPoE Server BNG releases
+# PPPoE BNG updates
 
-Public signed software releases for the PPPoE/BNG dashboard. No GitHub token is required for downloads.
+Signed generic software releases for the PPPoE BNG dashboard. Latest: v2026.12.14.3 adds Quick Set and includes the Ethernet/VLAN workspace rendering repair. See [Quick Set](QUICK-SET.md).
 
-## Dashboard updates
-
-The refreshed installation ISO includes an **Updates** sidebar tab. Use **Check for updates**, then **Review & install** to install a newer signed release. The tab shows progress and history; guarded rollback is available after a software update creates a backup.
-
-Current release: [v2026.12.14.2](https://github.com/fibernetlb/pppoe-bng/releases/tag/v2026.12.14.2), x86_64, kernel `6.8.0-149-generic`.
-
-This release fixes Ethernet/VLAN child-pane loading in the unified Interfaces workspace. See [INTERFACES-RENDER.md](INTERFACES-RENDER.md). It retains [all four interface tabs](INTERFACES-WORKSPACE.md), [named interface lists](INTERFACE-LISTS.md) and all prior fixes.
-
-Fixes are distributed as immutable, versioned GitHub releases. Each compatible BNG can review and install the update independently. Publishing a release does not automatically update any server.
-
-The update worker verifies the Ed25519 signature, SHA256 hashes, kernel ABI and software-file allowlist. Configuration, subscriber rates, quotas, pools, firewall rules and credentials are not update payload targets. Dashboard software updates restart the dashboard and configuration agent. Accel-PPP binary updates require separate explicit acknowledgement because they reconnect subscribers.
-
-There is no unattended automatic installation timer. The BNG needs working outbound DNS and HTTPS connectivity to download releases.
-
-## Command line
-
-The refreshed ISO also includes `sudo bng-update check`, `sudo bng-update apply`, and `sudo bng-update rollback --tag RELEASE_TAG`.
-
-## Private installation media
-
-The clone ISO is delivered separately and must stay private because it contains the saved server configuration and credentials. Never upload the ISO, RADIUS secrets, local account files, GitHub tokens or Ed25519 signing private key to this repository.
-
-## Release assets
-
-Each software release includes `bng-manifest.json`, `bng-manifest.sig`, and `bng-software.tar.gz`. The signing key stays private on the build server; only its public verification key is in the ISO.
-
-The optional maintenance helper has its own detached signature and must be verified separately before execution. It is not automatically executed by a normal dashboard software update.
-
-The original v2026.12.11 ISO predates the dashboard update worker. Use the refreshed ISO for the integrated Updates tab.
+Install through the authenticated dashboard Updates review workflow. No private server configuration, credentials, signing keys or clone ISO is published.
