@@ -1,5 +1,5 @@
 # PPPoE BNG updates
 
-Signed generic software releases for the PPPoE BNG dashboard. Latest: v2026.12.14.3 adds Quick Set and includes the Ethernet/VLAN workspace rendering repair. See [Quick Set](QUICK-SET.md).
+Latest signed generic software: v2026.12.14.4 adds [Blank or listed PPPoE service names](SERVICE-NAMES.md), including the prior Quick Set and interface rendering fixes.
 
-Install through the authenticated dashboard Updates review workflow. No private server configuration, credentials, signing keys or clone ISO is published.
+Install through the dashboard Updates review workflow after approval. Private configuration, credentials, signing keys and clone ISOs remain local.
