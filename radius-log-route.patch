@@ -1,0 +1,27 @@
+--- a/main.go
++++ b/main.go
+@@ -442,7 +442,7 @@
+ 			http.Error(w, "GET required", http.StatusMethodNotAllowed)
+ 			return
+ 		}
+-		if r.Method != "GET" && !(r.Method == "POST" && (strings.HasPrefix(r.URL.Path, "/api/updates/") || strings.HasPrefix(r.URL.Path, "/api/radius-services/") || strings.HasPrefix(r.URL.Path, "/api/client-firewall/") || strings.HasPrefix(r.URL.Path, "/api/qos/") || (r.URL.Path == "/api/asn-refresh" || strings.HasPrefix(r.URL.Path, "/api/asn-refresh/")) || strings.HasPrefix(r.URL.Path, "/api/tuning/") || strings.HasPrefix(r.URL.Path, "/api/shaper/") || strings.HasPrefix(r.URL.Path, "/api/tools/") || strings.HasPrefix(r.URL.Path, "/api/subscriber/") || strings.HasPrefix(r.URL.Path, "/api/dashboard/") || strings.HasPrefix(r.URL.Path, "/api/config/") || strings.HasPrefix(r.URL.Path, "/api/vlans/") || strings.HasPrefix(r.URL.Path, "/api/pppoe/") || r.URL.Path == "/api/interfaces/details" || strings.HasPrefix(r.URL.Path, "/api/ip/") || strings.HasPrefix(r.URL.Path, "/api/control/") || strings.HasPrefix(r.URL.Path, "/api/routes/") || strings.HasPrefix(r.URL.Path, "/api/wireos/"))) {
++		if r.Method != "GET" && !(r.Method == "POST" && (r.URL.Path == "/api/radius-log/sample" || strings.HasPrefix(r.URL.Path, "/api/updates/") || strings.HasPrefix(r.URL.Path, "/api/radius-services/") || strings.HasPrefix(r.URL.Path, "/api/client-firewall/") || strings.HasPrefix(r.URL.Path, "/api/qos/") || (r.URL.Path == "/api/asn-refresh" || strings.HasPrefix(r.URL.Path, "/api/asn-refresh/")) || strings.HasPrefix(r.URL.Path, "/api/tuning/") || strings.HasPrefix(r.URL.Path, "/api/shaper/") || strings.HasPrefix(r.URL.Path, "/api/tools/") || strings.HasPrefix(r.URL.Path, "/api/subscriber/") || strings.HasPrefix(r.URL.Path, "/api/dashboard/") || strings.HasPrefix(r.URL.Path, "/api/config/") || strings.HasPrefix(r.URL.Path, "/api/vlans/") || strings.HasPrefix(r.URL.Path, "/api/pppoe/") || r.URL.Path == "/api/interfaces/details" || strings.HasPrefix(r.URL.Path, "/api/ip/") || strings.HasPrefix(r.URL.Path, "/api/control/") || strings.HasPrefix(r.URL.Path, "/api/routes/") || strings.HasPrefix(r.URL.Path, "/api/wireos/"))) {
+ 			http.Error(w, "Method not allowed", 405)
+ 			return
+ 		}
+--- a/radius_log_route_test.go
++++ b/radius_log_route_test.go
+@@ -0,0 +1,13 @@
++package main
++
++import("encoding/json";"net/http";"net/http/httptest";"strings";"testing")
++
++func TestRadiusLogOuterMiddlewareDispatch(t *testing.T){
++ reached:=0;secured:=auth("fixture-user","fixture-password",http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){reached++;if r.URL.Path!="/api/radius-log/sample"||r.Method!="POST"{t.Fatal("wrong route")};responseJSON(w,200,map[string]bool{"reached":true})}))
++ for _,tc:=range []struct{method,path,user,password string;want int;dispatch bool}{{"POST","/api/radius-log/sample","fixture-user","fixture-password",200,true},{"POST","/api/radius-log/sample","","",401,false},{"POST","/api/radius-log/sample","fixture-user","wrong",401,false},{"PUT","/api/radius-log/sample","fixture-user","fixture-password",405,false},{"POST","/api/radius-log/save","fixture-user","fixture-password",405,false},{"POST","/api/radius-log/sample/extra","fixture-user","fixture-password",405,false}}{
++  before:=reached;r:=httptest.NewRequest(tc.method,tc.path,strings.NewReader(`{}`));if tc.user!=""{r.SetBasicAuth(tc.user,tc.password)};w:=httptest.NewRecorder();secured.ServeHTTP(w,r);if w.Code!=tc.want||((reached>before)!=tc.dispatch){t.Fatalf("%s %s status=%d dispatch=%v",tc.method,tc.path,w.Code,reached>before)};if tc.dispatch{var view map[string]bool;if json.Unmarshal(w.Body.Bytes(),&view)!=nil||!view["reached"]{t.Fatal("expected JSON dispatch")}}
++ }
++}
++func TestRadiusLogOuterMiddlewarePreservesCSRFAndMethod(t *testing.T){mux:=http.NewServeMux();configRoutes(mux);secured:=auth("fixture-user","fixture-password",mux)
++ for _,tc:=range []struct{method,csrf string;want int}{{"POST","",403},{"POST","wrong",403},{"GET","",405},{"DELETE","",405}}{r:=httptest.NewRequest(tc.method,"/api/radius-log/sample",strings.NewReader(`{}`));r.SetBasicAuth("fixture-user","fixture-password");r.Header.Set("Content-Type","application/json");r.Header.Set("X-CSRF-Token",tc.csrf);w:=httptest.NewRecorder();secured.ServeHTTP(w,r);if w.Code!=tc.want{t.Fatalf("%s returned %d: %s",tc.method,w.Code,w.Body.String())};if tc.method=="POST"||tc.method=="GET"{var view map[string]string;if json.Unmarshal(w.Body.Bytes(),&view)!=nil||view["error"]==""{t.Fatal("proxy denial should be JSON")}}}
++}

@@ -1,5 +1,3 @@
 # PPPoE BNG updates
 
-Latest signed generic release: v2026.12.15.1 adds [RADIUS Log](RADIUS-LOG.md), including pending Quick Set, interface rendering and PPPoE service-name UI support.
-
-Install through the authenticated dashboard Updates review workflow after approval. Private configuration, subscriber records, credentials, signing keys and clone ISOs stay local.
+Latest signed generic update: v2026.12.15.2 repairs the [RADIUS Log HTTP method allowlist](RADIUS-LOG-ROUTE.md). Use the dashboard Updates review workflow after approval. Private configuration, credentials and signing keys stay local.
