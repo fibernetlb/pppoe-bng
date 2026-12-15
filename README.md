@@ -1,5 +1,5 @@
 # PPPoE BNG updates
 
-Latest signed generic software: v2026.12.14.4 adds [Blank or listed PPPoE service names](SERVICE-NAMES.md), including the prior Quick Set and interface rendering fixes.
+Latest signed generic release: v2026.12.15.1 adds [RADIUS Log](RADIUS-LOG.md), including pending Quick Set, interface rendering and PPPoE service-name UI support.
 
-Install through the dashboard Updates review workflow after approval. Private configuration, credentials, signing keys and clone ISOs remain local.
+Install through the authenticated dashboard Updates review workflow after approval. Private configuration, subscriber records, credentials, signing keys and clone ISOs stay local.
