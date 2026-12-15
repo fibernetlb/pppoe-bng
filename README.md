@@ -1,7 +1,7 @@
 # PPPoE BNG updates
 
-Latest signed release: **v2026.12.15.4 — NAS/RADIUS connection reload without PPPoE restarts**.
+Latest signed release: **v2026.12.15.5 — temporary PAP troubleshooting view**.
 
-Use the BNG Updates tab to check and review the signed release. Installation restarts only the dashboard/configuration agent; the saved NAS/RADIUS draft is activated separately through Review without restart.
+Use Updates → Check → Review & install. Installation restarts only the dashboard/configuration agent; it starts no capture and leaves password display disabled. RADIUS Log → Show PAP passwords · 60s → confirm warning → Start live log enables temporary authorized inspection over HTTPS. CHAP passwords remain unavailable.
 
-See [NAS-RADIUS-RELOAD.md](NAS-RADIUS-RELOAD.md) for supported fields, session/accounting behavior and qualification. The generic source delta is [nas-radius-reload.patch](nas-radius-reload.patch). Existing releases remain immutable. Private server configuration, credentials, clone ISO and signing keys are excluded.
+See [RADIUS-LOG-PAP.md](RADIUS-LOG-PAP.md) and [radius-log-pap.patch](radius-log-pap.patch). The prior [NAS/RADIUS reload without PPPoE restarts](NAS-RADIUS-RELOAD.md) remains included. Private configurations, subscriber credentials, clone ISO and signing keys are excluded from GitHub.
