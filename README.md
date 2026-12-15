@@ -1,7 +1,9 @@
 # PPPoE BNG updates
 
-Latest signed release: **v2026.12.15.5 — temporary PAP troubleshooting view**.
+Latest signed release: **v2026.12.15.6 — table sorting, per-column Find and PAP/CHAP drafts**.
 
-Use Updates → Check → Review & install. Installation restarts only the dashboard/configuration agent; it starts no capture and leaves password display disabled. RADIUS Log → Show PAP passwords · 60s → confirm warning → Start live log enables temporary authorized inspection over HTTPS. CHAP passwords remain unavailable.
+Use Updates → Check → Review & install after approval. Installation restarts only the dashboard/configuration agent and leaves all running PPPoE servers unchanged.
 
-See [RADIUS-LOG-PAP.md](RADIUS-LOG-PAP.md) and [radius-log-pap.patch](radius-log-pap.patch). The prior [NAS/RADIUS reload without PPPoE restarts](NAS-RADIUS-RELOAD.md) remains included. Private configurations, subscriber credentials, clone ISO and signing keys are excluded from GitHub.
+See [TABLE-CONTROLS-AUTH-DRAFTS.md](TABLE-CONTROLS-AUTH-DRAFTS.md) and [table-controls-auth-drafts.patch](table-controls-auth-drafts.patch). New table filters cover loaded rows; native Online Users controls retain their existing scope. PAP/CHAP choices remain drafts: the current Accel-PPP build cannot activate a different method through reload without a server restart.
+
+The previous [temporary PAP log](RADIUS-LOG-PAP.md) and [NAS/RADIUS reload](NAS-RADIUS-RELOAD.md) remain included. Private server configuration, subscriber credentials, clone ISO and signing keys are excluded.

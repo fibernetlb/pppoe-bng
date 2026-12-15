@@ -1,0 +1,587 @@
+--- a/ppp_auth_protocol.go
++++ b/ppp_auth_protocol.go
+@@ -0,0 +1,10 @@
++package main
++
++import "strings"
++
++func validPPPAuthProtocol(value string)bool{return value==""||value=="both"||value=="pap"||value=="chap"}
++func effectivePPPAuthProtocol(value string)string{if value==""{return "both"};return value}
++func pppAuthProtocolLabel(value string)string{switch value{case "pap":return "PAP only";case "chap":return "CHAP-MD5 only";default:return "PAP + CHAP-MD5"}}
++func pppAuthenticationModules(config,method string)string{
++ switch method{case "pap":return strings.Replace(config,"\nauth_chap_md5\n","\n",1);case "chap":return strings.Replace(config,"\nauth_pap\n","\n",1);default:return config}
++}
+--- a/ppp_auth_protocol_test.go
++++ b/ppp_auth_protocol_test.go
+@@ -0,0 +1,21 @@
++package main
++
++import("encoding/json";"os";"path/filepath";"strings";"testing")
++
++func TestPPPAuthProtocolModulesAndValidation(t *testing.T){
++ for _,choice:=range []string{"","both","pap","chap"}{s:=radiusTestServer();s.AuthProtocol=choice;config,e:=pppConfig(s,"");if e!=nil{t.Fatal(e)};pap:=strings.Contains(config,"\nauth_pap\n");chap:=strings.Contains(config,"\nauth_chap_md5\n");if pap!=(choice!="chap")||chap!=(choice!="pap"){t.Fatal("wrong method modules",choice)};if strings.Contains(config,"noauth=")||!strings.Contains(config,"libradius-dashboard.so"){t.Fatal("authentication backend bypassed")}}
++ for _,choice:=range []string{"none","mschap","PAP","pap\nauth_mschap_v2"}{s:=radiusTestServer();s.AuthProtocol=choice;if len(validatePPPServer(s))==0{t.Fatal("unsupported method accepted")}}
++ s:=radiusTestServer();before,e:=pppConfig(s,"");if e!=nil{t.Fatal(e)};s.AuthProtocol="both";after,_:=pppConfig(s,"");if before!=after{t.Fatal("legacy default changed")}
++}
++func TestPPPAuthProtocolDefaultsStayDraftAndBackwardCompatible(t *testing.T){
++ a:=defaultsFixture(t);original,_:=json.Marshal(a.ppp)
++ for _,choice:=range []any{"invalid",1,true,""}{w:=sharedPost(a,"/api/pppoe/defaults/save",map[string]any{"revision":0,"pool_revision":5,"pools":nil,"auth_protocol":choice});if w.Code<400{t.Fatal("invalid default accepted")}}
++ w:=sharedPost(a,"/api/pppoe/defaults/save",map[string]any{"revision":0,"pool_revision":5,"pools":nil,"auth_protocol":"pap"});if w.Code!=200{t.Fatal(w.Code,w.Body.String())}
++ w=sharedPost(a,"/api/pppoe/defaults/save",map[string]any{"revision":1,"pool_revision":5,"pools":nil,"thread_count":4});if w.Code!=200{t.Fatal(w.Code,w.Body.String())}
++ defaults,e:=loadPPPServerDefaults(a.state);if e!=nil||defaults.AuthProtocol!="pap"{t.Fatal("legacy save reset authentication default",e)}
++ current,_:=json.Marshal(a.ppp);if string(current)!=string(original){t.Fatal("default save changed server state")}
++ old:=testPPPServer();old.ID=1;old.AuthProtocol="chap";a.ppp.Servers=[]PPPServer{old};edit:=old;edit.AuthProtocol="";if e=a.preparePPPServerPools(&edit);e!=nil||edit.AuthProtocol!="chap"{t.Fatal("legacy edit reset selected protocol",e)}
++ edit.AuthProtocol="both";if e=a.preparePPPServerPools(&edit);e!=nil||edit.AuthProtocol!="both"{t.Fatal("explicit both selection ignored",e)}
++ fresh:=testPPPServer();fresh.ID=0;if e=a.preparePPPServerPools(&fresh);e!=nil||fresh.AuthProtocol!="pap"{t.Fatal("new server did not inherit protocol",e)}
++ info,e:=os.Stat(filepath.Join(a.state,"pppoe-defaults.json"));if e!=nil||info.Mode().Perm()!=0600{t.Fatal("defaults privacy")}
++}
+--- a/pppoe_manage.go
++++ b/pppoe_manage.go
+@@ -19,6 +19,7 @@
+ )
+ 
+ type PPPServer struct {
++ AuthProtocol string `json:"auth_protocol,omitempty"`
+ 	BurstDefaults      *ConnectionBurstLimits `json:"burst_defaults,omitempty"`
+ 	ThreadCount        int                    `json:"thread_count,omitempty"`
+ 	PoolOverride       *PPPSharedPools        `json:"pool_override,omitempty"`
+@@ -111,7 +112,8 @@
+ 	if s.BurstDefaults != nil && validateConnectionBurst(*s.BurstDefaults) != nil {
+ 		e["burst_defaults"] = "PADI must be 0–10000 and concurrent starts 0–8192"
+ 	}
+-	if s.ThreadCount != 0 && !validPPPThreadCount(s.ThreadCount) {
++	if !validPPPAuthProtocol(s.AuthProtocol) {e["auth_protocol"]="Choose PAP, CHAP or both"}
++ if s.ThreadCount != 0 && !validPPPThreadCount(s.ThreadCount) {
+ 		e["thread_count"] = "Enter a thread count from 1 to 256"
+ 	}
+ 	if !atomPattern.MatchString(s.Name) {
+@@ -173,7 +175,8 @@
+ 		return "", f
+ 	}
+ 	cfg := fmt.Sprintf("[modules]\nlog_file\n/opt/isp-dashboard/accel-modules/libpppoe.so\nauth_chap_md5\nauth_pap\nchap-secrets\n/opt/isp-dashboard/accel-modules/libdashboard_pool_shared.so\n\n[core]\nthread-count=%d\nlog-error=/var/log/accel-ppp/server-%d-core.log\n\n[common]\nmax-sessions=8192\nsingle-session=deny\n\n[ppp]\nverbose=0\nmin-mtu=1280\nmtu=1492\nmru=1492\nipv4=require\nipv6=deny\nlcp-echo-interval=20\nlcp-echo-timeout=120\nunit-cache=1\n\n[pppoe]\nverbose=0\ninterface=%s\nac-name=%s\n", effectivePPPServerThreads(s), s.ID, s.Interface, s.Name)
+-	cfg = strings.Replace(cfg, "max-sessions=8192", fmt.Sprintf("max-sessions=%d", o.MaxSessions), 1)
++	cfg = pppAuthenticationModules(cfg,s.AuthProtocol)
++ cfg = strings.Replace(cfg, "max-sessions=8192", fmt.Sprintf("max-sessions=%d", o.MaxSessions), 1)
+ 	cfg = strings.Replace(cfg, "single-session=deny", "single-session="+o.SingleSession, 1)
+ 	if o.IgnoreCase {
+ 		cfg = strings.Replace(cfg, "[common]", "[common]\nsingle-session-ignore-case=1", 1)
+@@ -361,7 +364,7 @@
+ 	if capacity > uint64(optionsFor(s).MaxSessions) {
+ 		capacity = uint64(optionsFor(s).MaxSessions)
+ 	}
+-	return &PPPReview{Token: hex.EncodeToString(token), Expires: time.Now().Add(5 * time.Minute), Server: s, Config: cfg, Caller: caller, Revision: a.ppp.Revision, PoolRevision: a.ipPools.Revision, Snapshot: snap, Changes: []string{fmt.Sprintf("Start/restart %s on %s using %s authentication. Shared local accounts authenticate first with unlimited traffic; other usernames use RADIUS policy.", s.Name, s.Interface, optionsFor(s).AuthMode), "Single-session policy: " + optionsFor(s).SingleSession + " within this process; RADIUS must enforce one session across all NAS devices.", radiusAddressingDescription(s), "CoA uses one NAS listener restricted to the RADIUS source and secret, forwarding to private loopback listeners. Allow its UDP port through your network firewall.", "All profiles inherit shared RADIUS settings. Accounting-On/Off stays off because these processes share one NAS. Temporary verbose logs may contain subscriber identifiers.", fmt.Sprintf("Default pool capacity: %d sessions. RADIUS service pools use their own available remote addresses, limited by the shared local pool and session limit.", capacity), "PPPoE may share this Ethernet/VLAN with management. Existing IP services, management addresses and routes stay in place; clients on this Layer-2 segment can discover the PPPoE server.", "Enable IPv4 forwarding and restore this server at boot. Bring its Ethernet/VLAN link chain up; keep interface IP addresses and routes unchanged.", "Existing sessions on this server disconnect on restart. Upstream routing/NAT must already cover both pools; no firewall or NAT rule is added."}}, nil
++	return &PPPReview{Token: hex.EncodeToString(token), Expires: time.Now().Add(5 * time.Minute), Server: s, Config: cfg, Caller: caller, Revision: a.ppp.Revision, PoolRevision: a.ipPools.Revision, Snapshot: snap, Changes: []string{fmt.Sprintf("Start/restart %s on %s using %s authentication. Shared local accounts authenticate first with unlimited traffic; other usernames use RADIUS policy.", s.Name, s.Interface, optionsFor(s).AuthMode), "Single-session policy: " + optionsFor(s).SingleSession + " within this process; RADIUS must enforce one session across all NAS devices.", radiusAddressingDescription(s), "CoA uses one NAS listener restricted to the RADIUS source and secret, forwarding to private loopback listeners. Allow its UDP port through your network firewall.", "All profiles inherit shared RADIUS settings. Accounting-On/Off stays off because these processes share one NAS. Temporary verbose logs may contain subscriber identifiers.", fmt.Sprintf("Default pool capacity: %d sessions. RADIUS service pools use their own available remote addresses, limited by the shared local pool and session limit.", capacity), "PPPoE may share this Ethernet/VLAN with management. Existing IP services, management addresses and routes stay in place; clients on this Layer-2 segment can discover the PPPoE server.", "Enable IPv4 forwarding and restore this server at boot. Bring its Ethernet/VLAN link chain up; keep interface IP addresses and routes unchanged.", "PPP authentication: "+pppAuthProtocolLabel(s.AuthProtocol)+". Changing loaded authentication modules requires this server restart; the RADIUS/Local backend stays separately configured.", "Existing sessions on this server disconnect on restart. Upstream routing/NAT must already cover both pools; no firewall or NAT rule is added."}}, nil
+ }
+ func (a *configAgent) applyPPP(p PPPReview) (retErr error) {
+ 	s := p.Server
+--- a/ppp_profile_pools.go
++++ b/ppp_profile_pools.go
+@@ -120,7 +120,8 @@
+ 			} else {
+ 				s.BurstDefaults = nil
+ 			}
+-			if s.ThreadCount == 0 {
++			if s.AuthProtocol==""{s.AuthProtocol=old.AuthProtocol}
++ if s.ThreadCount == 0 {
+ 				s.ThreadCount = old.ThreadCount
+ 			}
+ 			s.PoolOverride = old.PoolOverride
+@@ -139,7 +140,8 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	if s.BurstDefaults == nil {
++	if s.AuthProtocol==""{s.AuthProtocol=effectivePPPAuthProtocol(defaults.AuthProtocol)}
++ if s.BurstDefaults == nil {
+ 		v := effectivePPPDefaultBursts(defaults)
+ 		s.BurstDefaults = &v
+ 	}
+--- a/ppp_defaults.go
++++ b/ppp_defaults.go
+@@ -14,6 +14,7 @@
+ // This template is independent of PPPState and its review revision. It never
+ // changes an existing profile, the shared pair, or a running allocator.
+ type PPPServerDefaults struct {
++ AuthProtocol string `json:"auth_protocol,omitempty"`
+ 	BurstDefaults *ConnectionBurstLimits `json:"burst_defaults,omitempty"`
+ 	ThreadCount   int                    `json:"thread_count,omitempty"`
+ 	Revision      int64                  `json:"revision"`
+@@ -79,7 +80,7 @@
+ 	if err != nil {
+ 		return state, err
+ 	}
+-	if json.Unmarshal(raw, &state) != nil || state.Revision < 0 || (state.BurstDefaults != nil && validateConnectionBurst(*state.BurstDefaults) != nil) || (state.ThreadCount != 0 && !validPPPThreadCount(state.ThreadCount)) || (state.Pools != nil && (state.Pools.LocalID < 1 || state.Pools.RemoteID < 1)) {
++	if json.Unmarshal(raw, &state) != nil || state.Revision < 0 || !validPPPAuthProtocol(state.AuthProtocol) || (state.BurstDefaults != nil && validateConnectionBurst(*state.BurstDefaults) != nil) || (state.ThreadCount != 0 && !validPPPThreadCount(state.ThreadCount)) || (state.Pools != nil && (state.Pools.LocalID < 1 || state.Pools.RemoteID < 1)) {
+ 		return state, errors.New("Saved new-server defaults are unreadable")
+ 	}
+ 	if state.DNS != "" {
+@@ -129,7 +130,7 @@
+ 		warnings = append(warnings, err.Error())
+ 	}
+ 	localIDs, remoteIDs := a.eligibleNewServerPools()
+-	return map[string]any{"revision": state.Revision, "pool_revision": a.ipPools.Revision, "pools": selected, "source": source, "warnings": warnings, "eligible_local_ids": localIDs, "eligible_remote_ids": remoteIDs, "local_pool_note": newServerLocalPoolNote, "padi_limit": effectivePPPDefaultBursts(state).PADI, "max_starting": effectivePPPDefaultBursts(state).Starting, "thread_count": effectivePPPDefaultThreads(state), "dns": effectivePPPDefaultsDNS(state), "dns_saved": state.DNS != ""}
++	return map[string]any{"auth_protocol": effectivePPPAuthProtocol(state.AuthProtocol), "revision": state.Revision, "pool_revision": a.ipPools.Revision, "pools": selected, "source": source, "warnings": warnings, "eligible_local_ids": localIDs, "eligible_remote_ids": remoteIDs, "local_pool_note": newServerLocalPoolNote, "padi_limit": effectivePPPDefaultBursts(state).PADI, "max_starting": effectivePPPDefaultBursts(state).Starting, "thread_count": effectivePPPDefaultThreads(state), "dns": effectivePPPDefaultsDNS(state), "dns_saved": state.DNS != ""}
+ }
+ 
+ func (a *configAgent) handlePPPServerDefaults(w http.ResponseWriter, r *http.Request) {
+@@ -166,6 +167,7 @@
+ 		return
+ 	}
+ 	var input struct {
++ AuthProtocol *string `json:"auth_protocol,omitempty"`
+ 		PADI         *int            `json:"padi_limit,omitempty"`
+ 		Starting     *int            `json:"max_starting,omitempty"`
+ 		ThreadCount  *int            `json:"thread_count,omitempty"`
+@@ -197,7 +199,9 @@
+ 		}
+ 		bursts = &v
+ 	}
+-	threads := state.ThreadCount
++	authProtocol:=state.AuthProtocol
++ if input.AuthProtocol!=nil {if !validPPPAuthProtocol(*input.AuthProtocol)||*input.AuthProtocol==""{fail(422,FieldErrors{"auth_protocol":"Choose PAP, CHAP or both"});return};authProtocol=*input.AuthProtocol}
++ threads := state.ThreadCount
+ 	if input.ThreadCount != nil {
+ 		if !validPPPThreadCount(*input.ThreadCount) {
+ 			fail(422, FieldErrors{"thread_count": "Enter a thread count from 1 to 256"})
+@@ -231,7 +235,7 @@
+ 			return
+ 		}
+ 	}
+-	next := PPPServerDefaults{BurstDefaults: bursts, Revision: state.Revision + 1, Pools: selected, DNS: dns, ThreadCount: threads}
++	next := PPPServerDefaults{AuthProtocol:authProtocol,BurstDefaults: bursts, Revision: state.Revision + 1, Pools: selected, DNS: dns, ThreadCount: threads}
+ 	raw, err := json.Marshal(next)
+ 	if err == nil {
+ 		err = atomicFile(filepath.Join(a.state, "pppoe-defaults.json"), raw, 0600)
+@@ -277,7 +281,7 @@
+ 	updated := 0
+ 	for i, old := range next.Servers {
+ 		samePair := old.PoolOverride != nil && *old.PoolOverride == *selected
+-		if samePair && old.DNS == effectivePPPDefaultsDNS(state) && old.ThreadCount == effectivePPPDefaultThreads(state) {
++		if samePair && old.DNS == effectivePPPDefaultsDNS(state) && old.ThreadCount == effectivePPPDefaultThreads(state) && effectivePPPAuthProtocol(old.AuthProtocol)==effectivePPPAuthProtocol(state.AuthProtocol) {
+ 			continue
+ 		}
+ 		s := old
+@@ -286,7 +290,8 @@
+ 		s.LocalPool = local
+ 		s.RemotePool = remote
+ 		s.DNS = effectivePPPDefaultsDNS(state)
+-		s.ThreadCount = effectivePPPDefaultThreads(state)
++		s.AuthProtocol=effectivePPPAuthProtocol(state.AuthProtocol)
++ s.ThreadCount = effectivePPPDefaultThreads(state)
+ 		if fields := validatePPPServer(a.effectivePPP(s)); len(fields) > 0 {
+ 			fail(422, fmt.Errorf("%s: %v", s.Name, fields))
+ 			return
+--- a/pppoe.ts
++++ b/pppoe.ts
+@@ -1,5 +1,5 @@
+ const pppServerCapacity=128;
+-type PPPServer={thread_count?:number;burst_defaults?:{padi_limit:number;max_starting:number};pool_override?:PPPPoolPair;sid_uppercase?:boolean;pending?:boolean;options?:PPPOptions;disabled?:boolean;id:number;name:string;interface:string;local_pool:string;remote_pool:string;service_mode:string;service_name:string;dns:string;revision:number;applied_revision:number};
++type PPPServer={auth_protocol?:string;thread_count?:number;burst_defaults?:{padi_limit:number;max_starting:number};pool_override?:PPPPoolPair;sid_uppercase?:boolean;pending?:boolean;options?:PPPOptions;disabled?:boolean;id:number;name:string;interface:string;local_pool:string;remote_pool:string;service_mode:string;service_name:string;dns:string;revision:number;applied_revision:number};
+ type PPPUser={server:number;username:string;enabled:boolean;has_password?:boolean};
+ type PPPView={common?:PPPOptions;shared_pools?:{local_id:number;remote_id:number};shared_saved?:boolean;revision:number;servers:PPPServer[];users:PPPUser[];csrf?:string};
+ type PPPPlan={mode?:string;all?:boolean;token:string;changes:string[];config:string};
+@@ -25,13 +25,13 @@
+ function pppServiceNamesValid(value:string){if(/[\r\n\t\x00]/.test(value)||value.length>1039)return false;const names=value.split(',').map(v=>v.trim());return names.length<=16&&names.every(n=>/^[a-zA-Z0-9_.:@ -]{1,64}$/.test(n))&&new Set(names).size===names.length}
+ function pppServiceLabel(s:PPPServer){return s.service_mode==='blank_named'?'Blank + '+s.service_name:s.service_mode==='named'?s.service_name:s.service_mode==='blank'?'Without a name':'Any'}
+ function pppServiceMode(){const mode=serverField('service_mode').value,named=mode==='named'||mode==='blank_named',input=serverField('service_name') as HTMLInputElement;byId('pppoe-service-name-field').hidden=!named;input.required=named;input.maxLength=mode==='blank_named'?1039:64;input.placeholder=mode==='blank_named'?'fiber,home,business':'Exact service name'}
+-function fillPPPServer(){const s=pppView.servers.find(v=>v.id===pppSelectedServer);for(const key of ['name','local_pool','remote_pool','service_mode','service_name','dns']){const value=s?String(s[key as keyof PPPServer]):key==='service_mode'?'any':key==='dns'?pppNewServerDNS():'';serverField(key).value=value}serverField('sid_uppercase').value=String(s?!!s.sid_uppercase:true);fillPPPEditorPools(s);pppServiceMode();put('pppoe-server-editor-title',s?'Edit server':'Add server');(byId('pppoe-advanced') as HTMLDetailsElement).open=false;put('pppoe-status',s?s.applied_revision===s.revision?'Applied configuration.':'Saved changes await activation.':'Add a server, then create its local users.');renderPPPInterfaces(s?.interface||'');put('pppoe-save-server',s?'Save server changes':'Save server');renderPPPServers();byId('pppoe-live-status').hidden=true}
++function fillPPPServer(){const s=pppView.servers.find(v=>v.id===pppSelectedServer);for(const key of ['name','local_pool','remote_pool','service_mode','service_name','dns']){const value=s?String(s[key as keyof PPPServer]):key==='service_mode'?'any':key==='dns'?pppNewServerDNS():'';serverField(key).value=value}serverField('auth_protocol').value=s?.auth_protocol||(!s?pppDefaultsView?.auth_protocol:'')||'both';serverField('sid_uppercase').value=String(s?!!s.sid_uppercase:true);fillPPPEditorPools(s);pppServiceMode();put('pppoe-server-editor-title',s?'Edit server':'Add server');(byId('pppoe-advanced') as HTMLDetailsElement).open=false;put('pppoe-status',s?s.applied_revision===s.revision?'Applied configuration.':'Saved changes await activation.':'Add a server, then create its local users.');renderPPPInterfaces(s?.interface||'');put('pppoe-save-server',s?'Save server changes':'Save server');renderPPPServers();byId('pppoe-live-status').hidden=true}
+ function renderPPPView(){if(!pppView.servers.some(s=>s.id===pppSelectedServer))pppSelectedServer=0;renderPPPInterfaces();const select=userField('server') as HTMLSelectElement;select.replaceChildren(new Option('All PPPoE servers','0'));select.value='0';select.disabled=true;const filter=byId('pppoe-user-filter') as HTMLSelectElement;filter.replaceChildren(new Option('All PPPoE servers',''));filter.hidden=true;renderPPPUsers();renderPPPServers();renderPPPOptionPicker()}
+ 
+ async function loadPPP(){if(pppBusy)return;pppBusy=true;try{pppView=await configRequest<PPPView>('/api/pppoe');if(pppView.csrf)csrf=pppView.csrf;pppReady=true;renderPPPView();put('pppoe-status',`${pppView.servers.length} servers · ${pppView.users.length} local users`)}catch(e){if(dashboardIsPause(e))return;pppReady=false;put('pppoe-status',(e as Error).message)}finally{pppBusy=false;renderPPPServers()}}
+ function pppSetBusy(busy:boolean){pppBusy=busy;for(const id of ['pppoe-save-server','pppoe-save-user','pppoe-new-server','pppoe-bulk-open','pppoe-new-user','pppoe-server-cancel','pppoe-user-cancel'])(byId(id) as HTMLButtonElement).disabled=busy;for(const el of byId('pppoe-server-rows').querySelectorAll('button'))(el as HTMLButtonElement).disabled=busy}
+ function pppError(error:unknown,form:HTMLFormElement){if(dashboardIsPause(error))return;const e=error as ConfigError,current=pppView.servers.find(server=>server.id===pppSelectedServer);if(e.fields&&(e.fields.local_pool||e.fields.remote_pool)&&current&&!current.pool_override&&pppView.shared_pools){showTab('ip');showIPTab('pools');put('shared-pools-status',e.fields.local_pool||e.fields.remote_pool);return}if(handlePPPOptionError(e,pppSelectedServer))return;if(form===pppServerForm&&form.hidden&&Object.keys(e.fields||{}).length)fillPPPServer();put('pppoe-status',e.message||String(e));for(const [key,value] of Object.entries(e.fields||{})){const pool=form===pppServerForm&&(key==='local_pool'||key==='remote_pool'||key==='pool_override');const el=pool?byId(key==='remote_pool'?'pppoe-remote-pool':'pppoe-local-pool'):form.elements.namedItem(key);if(el instanceof HTMLElement){form.hidden=false;el.hidden=false;if(key==='dns')(byId('pppoe-advanced') as HTMLDetailsElement).open=true;renderPPPServers();el.setAttribute('aria-invalid','true');el.focus();put('pppoe-status',value);break}}}
+-async function savePPPServer(){if(!pppReady)throw Error('Reload the PPPoE tab before saving.');const id=pppSelectedServer,extra=pppNewServerPoolPayload(id);const server:Record<string,unknown>={id,sid_uppercase:serverField('sid_uppercase').value==='true',...extra.server};for(const key of ['name','interface','local_pool','remote_pool','service_mode','service_name','dns'])server[key]=serverField(key).value.trim();if(server.service_mode==='blank_named'&&!pppServiceNamesValid(String(server.service_name)))throw Error('Enter 1–16 distinct comma-separated service names (1–64 plain characters each).');pppView=await configRequest<PPPView>('/api/pppoe/save-server',{revision:pppView.revision,server,...extra.request});renderPPPView();const saved=id||pppView.servers.find(s=>s.interface===server.interface)?.id||0;pppSelectedServer=saved;pppServerForm.hidden=true;fillPPPServer();put('pppoe-save-server','Save server changes');put('pppoe-status','Server saved. Add local users, then review activation.');return saved}
++async function savePPPServer(){if(!pppReady)throw Error('Reload the PPPoE tab before saving.');const id=pppSelectedServer,extra=pppNewServerPoolPayload(id);const server:Record<string,unknown>={id,auth_protocol:serverField('auth_protocol').value,sid_uppercase:serverField('sid_uppercase').value==='true',...extra.server};for(const key of ['name','interface','local_pool','remote_pool','service_mode','service_name','dns'])server[key]=serverField(key).value.trim();if(server.service_mode==='blank_named'&&!pppServiceNamesValid(String(server.service_name)))throw Error('Enter 1–16 distinct comma-separated service names (1–64 plain characters each).');pppView=await configRequest<PPPView>('/api/pppoe/save-server',{revision:pppView.revision,server,...extra.request});renderPPPView();const saved=id||pppView.servers.find(s=>s.interface===server.interface)?.id||0;pppSelectedServer=saved;pppServerForm.hidden=true;fillPPPServer();put('pppoe-save-server','Save server changes');put('pppoe-status','Server saved. Add local users, then review activation.');return saved}
+ pppServerForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy)return;pppSetBusy(true);try{await savePPPServer()}catch(e){if(!dashboardIsPause(e))pppError(e,pppServerForm)}finally{pppSetBusy(false)}});
+ pppUserForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy||!pppReady)return;pppSetBusy(true);try{pppView=await configRequest<PPPView>('/api/pppoe/save-user',{revision:pppView.revision,user:{server:0,username:userField('username').value.trim(),password:userField('password').value,enabled:(userField('enabled') as HTMLInputElement).checked}});userField('password').value='';pppUserForm.hidden=true;renderPPPView();byId('pppoe-new-user').focus();put('pppoe-status','Local account saved for all PPPoE servers. Enabled accounts authenticate locally; disabled accounts use RADIUS when configured.')}catch(e){pppError(e,pppUserForm)}finally{pppSetBusy(false)}});
+ serverField('service_mode').addEventListener('change',pppServiceMode);
+--- a/ppp_defaults.ts
++++ b/ppp_defaults.ts
+@@ -1,11 +1,12 @@
+ type PPPPoolPair={local_id:number;remote_id:number};
+-type PPPDefaultsView={padi_limit?:number;max_starting?:number;thread_count?:number;revision:number;pool_revision:number;pools:PPPPoolPair|null;source:'template'|'shared';dns?:string;dns_saved?:boolean;eligible_local_ids?:number[];eligible_remote_ids?:number[];local_pool_note?:string;warnings?:string[]};
++type PPPDefaultsView={auth_protocol?:string;padi_limit?:number;max_starting?:number;thread_count?:number;revision:number;pool_revision:number;pools:PPPPoolPair|null;source:'template'|'shared';dns?:string;dns_saved?:boolean;eligible_local_ids?:number[];eligible_remote_ids?:number[];local_pool_note?:string;warnings?:string[]};
+ let pppDefaultsView:PPPDefaultsView|null=null,pppDefaultsReady=false,pppDefaultsDirty=false,pppDefaultsPoolsDirty=false,pppDefaultsDNSDirty=false,pppDefaultsThreadsDirty=false,pppDefaultsBusy=false,pppDefaultsEditRevision=0,pppDefaultsLoading:Promise<void>|null=null;
+ let pppEditorPools:PPPPoolPair|null=null,pppEditorPoolRevision=0;
+ const pppDefaultsForm=byId('pppoe-defaults-form') as HTMLFormElement;
+ const pppDefaultsPool=(kind:string)=>byId('pppoe-default-'+kind+'-pool') as HTMLSelectElement;
+ const pppDefaultsDNS=byId('pppoe-default-dns') as HTMLInputElement;
+ const pppDefaultsThreads=byId('pppoe-default-threads') as HTMLInputElement;
++let pppDefaultsAuthDirty=false;const pppDefaultsAuth=byId('pppoe-default-auth-protocol') as HTMLSelectElement;
+ let pppDefaultsBurstDirty=false;
+ const pppDefaultsPADI=byId('pppoe-default-padi') as HTMLInputElement,pppDefaultsStarting=byId('pppoe-default-starting') as HTMLInputElement;
+ function readPPPDefaultBursts(){
+@@ -36,6 +37,7 @@
+  select.value=id?String(id):'';select.setCustomValidity(id&&!found?pppPoolChoiceError(kind,id):'');
+ }
+ function renderPPPDefaults(){
++ if(!pppDefaultsAuthDirty)pppDefaultsAuth.value=pppDefaultsView?.auth_protocol||'both';pppDefaultsAuth.disabled=!pppDefaultsReady||pppDefaultsBusy;
+  const saved=pppDefaultsView?.pools;
+  if(!pppDefaultsBurstDirty){pppDefaultsPADI.value=String(pppDefaultsView?.padi_limit??10);pppDefaultsStarting.value=String(pppDefaultsView?.max_starting??5)}
+  pppDefaultsPADI.disabled=pppDefaultsStarting.disabled=!pppDefaultsReady||pppDefaultsBusy;
+@@ -58,14 +60,15 @@
+  const pools={local_id:Number(pppDefaultsPool('local').value),remote_id:Number(pppDefaultsPool('remote').value)};
+  if(!pools.local_id||!pools.remote_id)throw Error('Choose enabled local and remote pools.');
+  validatePPPNewPoolPair(pools);
++ const auth_protocol=pppDefaultsAuth.value;if(!['both','pap','chap'].includes(auth_protocol))throw Error('Choose PAP, CHAP or both.');
+  const dns=readPPPDefaultDNS(),thread_count=readPPPDefaultThreads(),bursts=readPPPDefaultBursts();
+  pppDefaultsBusy=true;renderPPPDefaults();
+- try{const view=await configRequest<PPPDefaultsView>('/api/pppoe/defaults/save',{revision:pppDefaultsEditRevision,pool_revision:ipPools.revision,pools,dns,thread_count,...bursts});pppDefaultsView=view;pppDefaultsEditRevision=view.revision;pppDefaultsReady=true;pppDefaultsDirty=false;pppDefaultsPoolsDirty=false;pppDefaultsDNSDirty=false;pppDefaultsThreadsDirty=false;pppDefaultsBurstDirty=false;renderPPPDefaults();put('pppoe-defaults-status','Saved for new servers. Existing servers are unchanged.')}finally{pppDefaultsBusy=false;renderPPPDefaults()}
++ try{const view=await configRequest<PPPDefaultsView>('/api/pppoe/defaults/save',{revision:pppDefaultsEditRevision,pool_revision:ipPools.revision,pools,dns,auth_protocol,thread_count,...bursts});pppDefaultsView=view;pppDefaultsEditRevision=view.revision;pppDefaultsReady=true;pppDefaultsDirty=false;pppDefaultsPoolsDirty=false;pppDefaultsDNSDirty=false;pppDefaultsThreadsDirty=false;pppDefaultsBurstDirty=false;pppDefaultsAuthDirty=false;renderPPPDefaults();put('pppoe-defaults-status','Saved for new servers. Existing servers are unchanged.')}finally{pppDefaultsBusy=false;renderPPPDefaults()}
+ }
+ async function resetPPPDefaults(){
+  if(pppDefaultsBusy)return;if(!pppDefaultsReady||!ipPoolsReady)throw Error('Reload defaults and IP pools before resetting.');
+  pppDefaultsBusy=true;renderPPPDefaults();
+- try{const view=await configRequest<PPPDefaultsView>('/api/pppoe/defaults/save',{revision:pppDefaultsEditRevision,pool_revision:ipPools.revision,pools:null});pppDefaultsView=view;pppDefaultsEditRevision=view.revision;pppDefaultsReady=true;pppDefaultsPoolsDirty=false;pppDefaultsDirty=pppDefaultsDNSDirty||pppDefaultsThreadsDirty||pppDefaultsBurstDirty}finally{pppDefaultsBusy=false;renderPPPDefaults();if(pppDefaultsDNSDirty||pppDefaultsThreadsDirty||pppDefaultsBurstDirty)put('pppoe-defaults-status','Shared pool pair selected. Unsaved defaults remain.')}
++ try{const view=await configRequest<PPPDefaultsView>('/api/pppoe/defaults/save',{revision:pppDefaultsEditRevision,pool_revision:ipPools.revision,pools:null});pppDefaultsView=view;pppDefaultsEditRevision=view.revision;pppDefaultsReady=true;pppDefaultsPoolsDirty=false;pppDefaultsDirty=pppDefaultsDNSDirty||pppDefaultsThreadsDirty||pppDefaultsBurstDirty||pppDefaultsAuthDirty}finally{pppDefaultsBusy=false;renderPPPDefaults();if(pppDefaultsDNSDirty||pppDefaultsThreadsDirty||pppDefaultsBurstDirty||pppDefaultsAuthDirty)put('pppoe-defaults-status','Shared pool pair selected. Unsaved defaults remain.')}
+ }
+ function renderPPPEditorPoolOptions(){
+  for(const [kind,key] of [['local','local_pool'],['remote','remote_pool']]){const picker=byId('pppoe-'+kind+'-pool') as HTMLSelectElement;renderPPPEnabledPoolPicker(picker,pppEditorPools?.[kind==='local'?'local_id':'remote_id']||0,kind,pppSelectedServer!==0);picker.disabled=pppSelectedServer!==0||!pppPoolEligibilityReady();picker.required=pppSelectedServer===0;(serverField(key) as HTMLInputElement).readOnly=true;updatePPPPoolDisplay(kind,key)}
+@@ -104,8 +107,10 @@
+  if(pppDefaultsDirty)throw Error('Save defaults before updating all server drafts.');
+  if(!pppServerForm.hidden)throw Error('Close the server editor before updating all drafts.');
+  pppDefaultsBusy=true;pppBusy=true;renderPPPDefaults();renderPPPServers();let message='';
+- try{const result=await configRequest<{pppoe:PPPView;updated:number}>('/api/pppoe/defaults/update-all',{revision:pppDefaultsView.revision,pool_revision:ipPools.revision,ppp_revision:pppView.revision});pppView=result.pppoe;pppPlan=null;renderPPPView();message=result.updated+' server drafts updated: local/remote pools, DNS and thread count. Running servers are unchanged. Review activation separately.'}finally{pppDefaultsBusy=false;pppBusy=false;renderPPPDefaults();renderPPPServers();if(message)put('pppoe-defaults-status',message)}
++ try{const result=await configRequest<{pppoe:PPPView;updated:number}>('/api/pppoe/defaults/update-all',{revision:pppDefaultsView.revision,pool_revision:ipPools.revision,ppp_revision:pppView.revision});pppView=result.pppoe;pppPlan=null;renderPPPView();message=result.updated+' server drafts updated: local/remote pools, DNS, thread count and authentication protocol. Running servers are unchanged. Review activation separately.'}finally{pppDefaultsBusy=false;pppBusy=false;renderPPPDefaults();renderPPPServers();if(message)put('pppoe-defaults-status',message)}
+ }
+ byId('pppoe-defaults-update-all').addEventListener('click',async()=>{try{await updateAllPPPDefaultDrafts()}catch(error){if(!dashboardIsPause(error))put('pppoe-defaults-status',(error as Error).message)}});
+ 
+ for(const input of [pppDefaultsPADI,pppDefaultsStarting])input.addEventListener('input',()=>{pppDefaultsDirty=true;pppDefaultsBurstDirty=true;put('pppoe-defaults-status','Unsaved new-server admission defaults.');renderPPPDefaults()});
++
++pppDefaultsAuth.addEventListener('change',()=>{pppDefaultsDirty=true;pppDefaultsAuthDirty=true;put('pppoe-defaults-status','Unsaved authentication default. Existing servers stay unchanged.');renderPPPDefaults()});
+--- a/ppp_bulk.ts
++++ b/ppp_bulk.ts
+@@ -1,5 +1,5 @@
+ type PPPBulkAction='edit'|'enable'|'disable'|'review'|'delete';
+-type PPPBulkPatch={dns?:string;thread_count?:number;service_mode?:string;service_name?:string;sid_uppercase?:boolean};
++type PPPBulkPatch={auth_protocol?:string;dns?:string;thread_count?:number;service_mode?:string;service_name?:string;sid_uppercase?:boolean};
+ type PPPBulkRow={source:PPPServer;payload?:Record<string,unknown>;review?:ReviewChange&{config?:string};status:string;detail:string;changes:string[]};
+ type PPPBulkPlan={action:PPPBulkAction;revision:number;rows:PPPBulkRow[]};
+ const pppBulkSelection=new Set<number>(),pppBulkInterfaces=new Set<string>();
+@@ -41,13 +41,14 @@
+  try{await loadPPP();await Promise.all([loadPPPDefaults(),loadIPPools(),loadVLANs(),headerSummary()]);renderPPPBulkInterfaces();(byId('pppoe-bulk-create-editor') as HTMLDetailsElement).open=true;byId('pppoe-bulk-interface-filter').focus()}
+  catch(error){put('pppoe-bulk-create-status',(error as Error).message)}
+ }
+-function pppBulkFingerprint(s:PPPServer){return JSON.stringify([s.id,s.revision,s.applied_revision,s.disabled,s.interface,s.name,s.local_pool,s.remote_pool,s.dns,s.service_mode,s.service_name,s.thread_count,s.sid_uppercase,s.pool_override,s.burst_defaults])}
+-function pppBulkEditPayload(s:PPPServer,patch:PPPBulkPatch){return {id:s.id,name:s.name,interface:s.interface,local_pool:s.local_pool,remote_pool:s.remote_pool,service_mode:s.service_mode,service_name:s.service_name,dns:s.dns,...(s.thread_count!==undefined?{thread_count:s.thread_count}:{}),...(s.sid_uppercase!==undefined?{sid_uppercase:s.sid_uppercase}:{}),...(s.pool_override?{pool_override:{...s.pool_override}}:{}),...patch}}
++function pppBulkFingerprint(s:PPPServer){return JSON.stringify([s.id,s.revision,s.applied_revision,s.disabled,s.interface,s.name,s.local_pool,s.remote_pool,s.dns,s.service_mode,s.service_name,s.thread_count,s.auth_protocol,s.sid_uppercase,s.pool_override,s.burst_defaults])}
++function pppBulkEditPayload(s:PPPServer,patch:PPPBulkPatch){return {id:s.id,name:s.name,interface:s.interface,local_pool:s.local_pool,remote_pool:s.remote_pool,service_mode:s.service_mode,service_name:s.service_name,auth_protocol:s.auth_protocol||'both',dns:s.dns,...(s.thread_count!==undefined?{thread_count:s.thread_count}:{}),...(s.sid_uppercase!==undefined?{sid_uppercase:s.sid_uppercase}:{}),...(s.pool_override?{pool_override:{...s.pool_override}}:{}),...patch}}
+ function readPPPBulkPatch():PPPBulkPatch{
+  const field=(key:string)=>(pppBulkEditForm.elements.namedItem(key) as HTMLInputElement|HTMLSelectElement).value.trim(),patch:PPPBulkPatch={};
+  if(field('dns'))patch.dns=normalizePPPDefaultDNS(field('dns'));
+  if(field('threads')){if(!/^\d+$/.test(field('threads'))||Number(field('threads'))<1||Number(field('threads'))>256)throw Error('Threads must be 1–256.');patch.thread_count=Number(field('threads'))}
+  const mode=field('service_mode');if(mode!=='keep'){if(!['any','blank','named','blank_named'].includes(mode))throw Error('Invalid service mode');patch.service_mode=mode;patch.service_name=(mode==='named'||mode==='blank_named')?field('service_name'):'';if(mode==='named'&&!/^[a-zA-Z0-9_.:@ -]{1,64}$/.test(patch.service_name))throw Error('Enter a valid service name.');if(mode==='blank_named'&&!pppServiceNamesValid(patch.service_name))throw Error('Enter 1–16 distinct comma-separated service names (1–64 plain characters each).')}
++ const auth=field('auth_protocol');if(auth!=='keep'){if(!['pap','chap','both'].includes(auth))throw Error('Choose PAP, CHAP or both.');patch.auth_protocol=auth}
+  const mac=field('mac');if(mac!=='keep'){if(!['upper','lower'].includes(mac))throw Error('Invalid MAC format');patch.sid_uppercase=mac==='upper'}
+  if(!Object.keys(patch).length)throw Error('Choose at least one setting to change.');return patch;
+ }
+@@ -71,7 +72,7 @@
+   let revision=fresh.revision;pppView=fresh;
+   for(const name of selected){
+    put('pppoe-bulk-create-status',`Saving ${created.length+1} of ${selected.length}: ${name}…`);
+-   const server={id:0,name:'PPPoE-'+name,interface:name,local_pool:local.range,remote_pool:remote.range,pool_override:{...pair},dns:defaults.dns||'1.1.1.1,9.9.9.9',thread_count:defaults.thread_count??8,burst_defaults:{padi_limit:defaults.padi_limit??10,max_starting:defaults.max_starting??5},service_mode:'any',service_name:'',sid_uppercase:true};
++   const server={id:0,name:'PPPoE-'+name,interface:name,local_pool:local.range,remote_pool:remote.range,pool_override:{...pair},dns:defaults.dns||'1.1.1.1,9.9.9.9',thread_count:defaults.thread_count??8,auth_protocol:defaults.auth_protocol||'both',burst_defaults:{padi_limit:defaults.padi_limit??10,max_starting:defaults.max_starting??5},service_mode:'any',service_name:'',sid_uppercase:true};
+    const result=await configRequest<PPPView>('/api/pppoe/save-server',{revision,pool_revision:pools.revision,server});
+    if(!result.servers.some(s=>s.interface===name&&s.applied_revision===0&&s.disabled))throw Error('Draft save needs verification; do not retry automatically.');
+    pppView=result;revision=result.revision;created.push(name);pppBulkInterfaces.delete(name);
+--- a/table_tools.js
++++ b/table_tools.js
+@@ -0,0 +1,82 @@
++// Presentation only: no requests, stored configuration changes or polling.
++const dashboardTableTools = (() => {
++ const states=new WeakMap(),queued=new Set(),collator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
++ let frame=0,watching=false;
++ const root=document.body;
++ function visible(table){return !document.hidden&&table.isConnected&&!table.closest('[hidden]')&&!table.closest('dialog:not([open])')&&table.getClientRects().length>0}
++ function label(cell){
++  if(cell.dataset.dashboardTableLabel)return cell.dataset.dashboardTableLabel;
++  const copy=cell.cloneNode(true);for(const input of copy.querySelectorAll('input,select,small,[aria-hidden=true]'))input.remove();
++  return (cell.dataset.tuningSortLabel||copy.textContent||'').replace(/[↕↑↓!]/g,'').replace(/\s+/g,' ').trim();
++ }
++ function cellText(cell){
++  if(!cell)return '';
++  const fields=Array.from(cell.querySelectorAll('input,select,textarea'));
++  if(fields.length)return fields.map(input=>input.type==='password'?'Hidden':input.type==='checkbox'?(input.checked?'Enabled':'Disabled'):input.tagName==='SELECT'?(input.selectedOptions[0]?.textContent||input.value):input.value).join(' ').trim();
++  return (cell.textContent||'').replace(/\s+/g,' ').trim();
++ }
++ function value(raw){
++  const text=String(raw).trim();if(!text||/^(?:—|–|-|n\/a|unavailable|waiting(?:.*)?)$/i.test(text))return {text,missing:true};
++  const number=text.match(/^([+-]?[\d,]+(?:\.\d+)?)\s*(%|[kmgt]?bps|[kmgt]?b|[kmgt]?ib|bytes|ms|us|s|hz|[kmg]hz)?(?:\s|$)/i);
++  if(number){const factors={'':1,'%':1,b:1,kb:1e3,mb:1e6,gb:1e9,tb:1e12,kib:1024,mib:1048576,gib:1073741824,tib:1099511627776,bytes:1,bps:1,kbps:1e3,mbps:1e6,gbps:1e9,tbps:1e12,us:1e-6,ms:1e-3,s:1,hz:1,khz:1e3,mhz:1e6,ghz:1e9};const n=Number(number[1].replace(/,/g,''))*factors[(number[2]||'').toLowerCase()];if(Number.isFinite(n))return {text,number:n,missing:false}}
++  return {text,missing:false};
++ }
++ function compare(a,b,direction){if(a.missing||b.missing)return a.missing===b.missing?0:a.missing?1:-1;const result=a.number!==undefined&&b.number!==undefined?a.number-b.number:collator.compare(a.text,b.text);return direction==='descending'?-result:result}
++ function matches(text,query){return !query||String(text).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())}
++ function watch(){if(!document.hidden&&!watching){observer.observe(root,{subtree:true,childList:true,characterData:true});watching=true}}
++ function pause(){observer.disconnect();watching=false;if(frame)cancelAnimationFrame(frame);frame=0;queued.clear()}
++ function stateFor(table){let state=states.get(table);if(!state){state={filters:new Map(),sort:null};states.set(table,state)}return state}
++ function nativeSort(cell){return Array.from(cell.querySelectorAll('button')).some(button=>!button.hasAttribute('data-dashboard-table-sort')&&!/^(?:!|help)$/i.test(button.textContent.trim()))}
++ function configure(table){
++  const head=table.tHead,header=head?.rows[0];if(!head||!header||!header.cells.length)return;
++  const headers=Array.from(header.cells),state=stateFor(table);table.classList.add('dashboard-table-ready');
++  // Online Users, QOS and Torch already implement their full column controls.
++  const existing=head.querySelectorAll('input:not([data-dashboard-table-find])');
++  if(existing.length>=Math.max(1,headers.length-1))return;
++  for(const cell of headers){
++   const name=label(cell);if(!name)continue;cell.dataset.dashboardTableLabel=name;
++   if(nativeSort(cell)||cell.querySelector('input,select')||/^actions?$/i.test(name))continue;
++   if(!cell.querySelector('[data-dashboard-table-sort]')){
++    const button=document.createElement('button');button.type='button';button.className='dashboard-table-sort';button.dataset.dashboardTableSort='true';button.append(...Array.from(cell.childNodes));
++    const arrow=document.createElement('span');arrow.className='dashboard-table-arrow';arrow.setAttribute('aria-hidden','true');button.append(arrow);cell.append(button);
++    button.addEventListener('click',()=>{const previous=state.sort;state.sort={column:name,direction:previous?.column===name&&previous.direction==='ascending'?'descending':'ascending'};schedule(table)});
++   }
++   const active=state.sort?.column===name;cell.setAttribute('aria-sort',active?state.sort.direction:'none');const button=cell.querySelector('[data-dashboard-table-sort]');button.setAttribute('aria-label','Sort '+name+' '+(active&&state.sort.direction==='ascending'?'descending':'ascending'));button.querySelector('.dashboard-table-arrow').textContent=active?(state.sort.direction==='ascending'?'↑':'↓'):'↕';
++  }
++  let filters=head.querySelector('[data-dashboard-table-filters]');
++  if(!filters||filters.cells.length!==headers.length||Array.from(filters.cells).some((cell,i)=>cell.dataset.dashboardTableKey!==label(headers[i]))){
++   filters?.remove();filters=document.createElement('tr');filters.className='dashboard-table-filters';filters.dataset.dashboardTableFilters='true';
++   headers.forEach((header,index)=>{
++    const name=label(header),cell=document.createElement('th'),input=document.createElement('input');cell.dataset.dashboardTableKey=name;cell.scope='col';input.type='search';input.autocomplete='off';input.maxLength=128;input.placeholder=name?'Find…':'—';input.disabled=!name;input.dataset.dashboardTableFind='true';input.setAttribute('aria-label','Find '+(name||'column '+(index+1)));input.title='Filters rows currently loaded in this table.';input.value=state.filters.get(name)||'';
++    cell.hidden=header.hidden;input.addEventListener('input',()=>{state.filters.set(name,input.value);schedule(table)});input.addEventListener('click',event=>event.stopPropagation());cell.append(input);filters.append(cell);
++   });head.append(filters);
++  }
++  headers.forEach((header,i)=>{filters.cells[i].hidden=header.hidden});
++  apply(table,headers,state);
++ }
++ function apply(table,headers,state){
++  for(const body of table.tBodies){
++   const rows=Array.from(body.rows).filter(row=>!row.hasAttribute('data-dashboard-table-empty'));
++   const data=rows.filter(row=>row.cells.length===headers.length&&!Array.from(row.cells).some(cell=>cell.colSpan>1));
++   let count=0;for(const row of data){const match=headers.every((cell,i)=>matches(cellText(row.cells[i]),state.filters.get(label(cell))||''));row.classList.toggle('dashboard-table-filtered-out',!match);if(match)count++}
++   const column=state.sort?headers.findIndex(cell=>label(cell)===state.sort.column):-1;
++   // Preserve focused row inputs and event handlers. Native sorters retain
++   // control of their own columns; saved model arrays are never reordered.
++   if(column>=0&&!body.contains(document.activeElement)){
++    const sorted=data.map((row,index)=>({row,index,value:value(cellText(row.cells[column]))})).sort((a,b)=>compare(a.value,b.value,state.sort.direction)||a.index-b.index).map(item=>item.row);
++    const order=[...sorted,...rows.filter(row=>!data.includes(row))];if(order.some((row,i)=>row!==rows[i]))body.append(...order);
++   }
++   const empty=body.querySelector('[data-dashboard-table-empty]');if(data.length&&!count){if(!empty){const row=document.createElement('tr'),cell=document.createElement('td');row.dataset.dashboardTableEmpty='true';cell.colSpan=headers.length;cell.textContent='No rows match the column filters.';row.append(cell);body.append(row)}}else empty?.remove();
++  }
++ }
++ function flush(){frame=0;observer.disconnect();watching=false;try{const tables=Array.from(queued);queued.clear();for(const table of tables)if(visible(table))configure(table)}finally{watch()}}
++ function schedule(table){if(document.hidden)return;if(table)queued.add(table);else for(const item of document.querySelectorAll('table'))if(visible(item))queued.add(item);if(queued.size&&!frame)frame=requestAnimationFrame(flush)}
++ const observer=new MutationObserver(records=>{
++  for(const record of records){const target=record.target.nodeType===1?record.target:record.target.parentElement;const table=target?.closest('table');if(table){if(visible(table))schedule(table);continue}for(const node of record.addedNodes){if(node.nodeType===1&&(node.matches('table')||node.querySelector('table'))){schedule();break}}}
++ });
++ document.addEventListener('click',event=>{const cell=event.target.closest?.('th');if(cell&&event.target.closest('button')&&!event.target.closest('[data-dashboard-table-sort]')){const table=cell.closest('table'),state=states.get(table);if(state)state.sort=null}schedule()});
++ document.addEventListener('input',event=>{const table=event.target.closest?.('table');if(table)schedule(table)});
++ document.addEventListener('visibilitychange',()=>{if(document.hidden)pause();else{watch();schedule()}});
++ window.addEventListener('dashboard-tab-change',()=>schedule());window.addEventListener('pagehide',pause);window.addEventListener('pageshow',()=>{watch();schedule()});
++ watch();schedule();return {value,compare,matches,pause,schedule};
++})();
+--- a/web/app.js
++++ b/web/app.js
+@@ -731,13 +731,13 @@
+ function pppServiceNamesValid(value){if(/[\r\n\t\x00]/.test(value)||value.length>1039)return false;const names=value.split(',').map(v=>v.trim());return names.length<=16&&names.every(n=>/^[a-zA-Z0-9_.:@ -]{1,64}$/.test(n))&&new Set(names).size===names.length}
+ function pppServiceLabel(s){return s.service_mode==='blank_named'?'Blank + '+s.service_name:s.service_mode==='named'?s.service_name:s.service_mode==='blank'?'Without a name':'Any'}
+ function pppServiceMode(){const mode=serverField('service_mode').value,named=mode==='named'||mode==='blank_named',input=serverField('service_name');byId('pppoe-service-name-field').hidden=!named;input.required=named;input.maxLength=mode==='blank_named'?1039:64;input.placeholder=mode==='blank_named'?'fiber,home,business':'Exact service name'}
+-function fillPPPServer(){const s=pppView.servers.find(v=>v.id===pppSelectedServer);for(const key of ['name','local_pool','remote_pool','service_mode','service_name','dns']){const value=s?String(s[key                   ]):key==='service_mode'?'any':key==='dns'?pppNewServerDNS():'';serverField(key).value=value}serverField('sid_uppercase').value=String(s?!!s.sid_uppercase:true);fillPPPEditorPools(s);pppServiceMode();put('pppoe-server-editor-title',s?'Edit server':'Add server');(byId('pppoe-advanced')                      ).open=false;put('pppoe-status',s?s.applied_revision===s.revision?'Applied configuration.':'Saved changes await activation.':'Add a server, then create its local users.');renderPPPInterfaces(s?.interface||'');put('pppoe-save-server',s?'Save server changes':'Save server');renderPPPServers();byId('pppoe-live-status').hidden=true}
++function fillPPPServer(){const s=pppView.servers.find(v=>v.id===pppSelectedServer);for(const key of ['name','local_pool','remote_pool','service_mode','service_name','dns']){const value=s?String(s[key                   ]):key==='service_mode'?'any':key==='dns'?pppNewServerDNS():'';serverField(key).value=value}serverField('auth_protocol').value=s?.auth_protocol||(!s?pppDefaultsView?.auth_protocol:'')||'both';serverField('sid_uppercase').value=String(s?!!s.sid_uppercase:true);fillPPPEditorPools(s);pppServiceMode();put('pppoe-server-editor-title',s?'Edit server':'Add server');(byId('pppoe-advanced')                      ).open=false;put('pppoe-status',s?s.applied_revision===s.revision?'Applied configuration.':'Saved changes await activation.':'Add a server, then create its local users.');renderPPPInterfaces(s?.interface||'');put('pppoe-save-server',s?'Save server changes':'Save server');renderPPPServers();byId('pppoe-live-status').hidden=true}
+ function renderPPPView(){if(!pppView.servers.some(s=>s.id===pppSelectedServer))pppSelectedServer=0;renderPPPInterfaces();const select=userField('server')                     ;select.replaceChildren(new Option('All PPPoE servers','0'));select.value='0';select.disabled=true;const filter=byId('pppoe-user-filter')                     ;filter.replaceChildren(new Option('All PPPoE servers',''));filter.hidden=true;renderPPPUsers();renderPPPServers();renderPPPOptionPicker()}
+ 
+ async function loadPPP(){if(pppBusy)return;pppBusy=true;try{pppView=await configRequest         ('/api/pppoe');if(pppView.csrf)csrf=pppView.csrf;pppReady=true;renderPPPView();put('pppoe-status',`${pppView.servers.length} servers · ${pppView.users.length} local users`)}catch(e){if(dashboardIsPause(e))return;pppReady=false;put('pppoe-status',(e         ).message)}finally{pppBusy=false;renderPPPServers()}}
+ function pppSetBusy(busy        ){pppBusy=busy;for(const id of ['pppoe-save-server','pppoe-save-user','pppoe-new-server','pppoe-bulk-open','pppoe-new-user','pppoe-server-cancel','pppoe-user-cancel'])(byId(id)                     ).disabled=busy;for(const el of byId('pppoe-server-rows').querySelectorAll('button'))(el                     ).disabled=busy}
+ function pppError(error        ,form                ){if(dashboardIsPause(error))return;const e=error               ,current=pppView.servers.find(server=>server.id===pppSelectedServer);if(e.fields&&(e.fields.local_pool||e.fields.remote_pool)&&current&&!current.pool_override&&pppView.shared_pools){showTab('ip');showIPTab('pools');put('shared-pools-status',e.fields.local_pool||e.fields.remote_pool);return}if(handlePPPOptionError(e,pppSelectedServer))return;if(form===pppServerForm&&form.hidden&&Object.keys(e.fields||{}).length)fillPPPServer();put('pppoe-status',e.message||String(e));for(const [key,value] of Object.entries(e.fields||{})){const pool=form===pppServerForm&&(key==='local_pool'||key==='remote_pool'||key==='pool_override');const el=pool?byId(key==='remote_pool'?'pppoe-remote-pool':'pppoe-local-pool'):form.elements.namedItem(key);if(el instanceof HTMLElement){form.hidden=false;el.hidden=false;if(key==='dns')(byId('pppoe-advanced')                      ).open=true;renderPPPServers();el.setAttribute('aria-invalid','true');el.focus();put('pppoe-status',value);break}}}
+-async function savePPPServer(){if(!pppReady)throw Error('Reload the PPPoE tab before saving.');const id=pppSelectedServer,extra=pppNewServerPoolPayload(id);const server                       ={id,sid_uppercase:serverField('sid_uppercase').value==='true',...extra.server};for(const key of ['name','interface','local_pool','remote_pool','service_mode','service_name','dns'])server[key]=serverField(key).value.trim();if(server.service_mode==='blank_named'&&!pppServiceNamesValid(String(server.service_name)))throw Error('Enter 1–16 distinct comma-separated service names (1–64 plain characters each).');pppView=await configRequest         ('/api/pppoe/save-server',{revision:pppView.revision,server,...extra.request});renderPPPView();const saved=id||pppView.servers.find(s=>s.interface===server.interface)?.id||0;pppSelectedServer=saved;pppServerForm.hidden=true;fillPPPServer();put('pppoe-save-server','Save server changes');put('pppoe-status','Server saved. Add local users, then review activation.');return saved}
++async function savePPPServer(){if(!pppReady)throw Error('Reload the PPPoE tab before saving.');const id=pppSelectedServer,extra=pppNewServerPoolPayload(id);const server                       ={id,auth_protocol:serverField('auth_protocol').value,sid_uppercase:serverField('sid_uppercase').value==='true',...extra.server};for(const key of ['name','interface','local_pool','remote_pool','service_mode','service_name','dns'])server[key]=serverField(key).value.trim();if(server.service_mode==='blank_named'&&!pppServiceNamesValid(String(server.service_name)))throw Error('Enter 1–16 distinct comma-separated service names (1–64 plain characters each).');pppView=await configRequest         ('/api/pppoe/save-server',{revision:pppView.revision,server,...extra.request});renderPPPView();const saved=id||pppView.servers.find(s=>s.interface===server.interface)?.id||0;pppSelectedServer=saved;pppServerForm.hidden=true;fillPPPServer();put('pppoe-save-server','Save server changes');put('pppoe-status','Server saved. Add local users, then review activation.');return saved}
+ pppServerForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy)return;pppSetBusy(true);try{await savePPPServer()}catch(e){if(!dashboardIsPause(e))pppError(e,pppServerForm)}finally{pppSetBusy(false)}});
+ pppUserForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy||!pppReady)return;pppSetBusy(true);try{pppView=await configRequest         ('/api/pppoe/save-user',{revision:pppView.revision,user:{server:0,username:userField('username').value.trim(),password:userField('password').value,enabled:(userField('enabled')                    ).checked}});userField('password').value='';pppUserForm.hidden=true;renderPPPView();byId('pppoe-new-user').focus();put('pppoe-status','Local account saved for all PPPoE servers. Enabled accounts authenticate locally; disabled accounts use RADIUS when configured.')}catch(e){pppError(e,pppUserForm)}finally{pppSetBusy(false)}});
+ serverField('service_mode').addEventListener('change',pppServiceMode);
+@@ -836,6 +836,7 @@
+ const pppDefaultsPool=(kind       )=>byId('pppoe-default-'+kind+'-pool')                     ;
+ const pppDefaultsDNS=byId('pppoe-default-dns')                    ;
+ const pppDefaultsThreads=byId('pppoe-default-threads')                    ;
++let pppDefaultsAuthDirty=false;const pppDefaultsAuth=byId('pppoe-default-auth-protocol');
+ let pppDefaultsBurstDirty=false;
+ const pppDefaultsPADI=byId('pppoe-default-padi')                    ,pppDefaultsStarting=byId('pppoe-default-starting')                    ;
+ function readPPPDefaultBursts(){
+@@ -866,6 +867,7 @@
+  select.value=id?String(id):'';select.setCustomValidity(id&&!found?pppPoolChoiceError(kind,id):'');
+ }
+ function renderPPPDefaults(){
++ if(!pppDefaultsAuthDirty)pppDefaultsAuth.value=pppDefaultsView?.auth_protocol||'both';pppDefaultsAuth.disabled=!pppDefaultsReady||pppDefaultsBusy;
+  const saved=pppDefaultsView?.pools;
+  if(!pppDefaultsBurstDirty){pppDefaultsPADI.value=String(pppDefaultsView?.padi_limit??10);pppDefaultsStarting.value=String(pppDefaultsView?.max_starting??5)}
+  pppDefaultsPADI.disabled=pppDefaultsStarting.disabled=!pppDefaultsReady||pppDefaultsBusy;
+@@ -888,14 +890,15 @@
+  const pools={local_id:Number(pppDefaultsPool('local').value),remote_id:Number(pppDefaultsPool('remote').value)};
+  if(!pools.local_id||!pools.remote_id)throw Error('Choose enabled local and remote pools.');
+  validatePPPNewPoolPair(pools);
++ const auth_protocol=pppDefaultsAuth.value;if(!['both','pap','chap'].includes(auth_protocol))throw Error('Choose PAP, CHAP or both.');
+  const dns=readPPPDefaultDNS(),thread_count=readPPPDefaultThreads(),bursts=readPPPDefaultBursts();
+  pppDefaultsBusy=true;renderPPPDefaults();
+- try{const view=await configRequest                 ('/api/pppoe/defaults/save',{revision:pppDefaultsEditRevision,pool_revision:ipPools.revision,pools,dns,thread_count,...bursts});pppDefaultsView=view;pppDefaultsEditRevision=view.revision;pppDefaultsReady=true;pppDefaultsDirty=false;pppDefaultsPoolsDirty=false;pppDefaultsDNSDirty=false;pppDefaultsThreadsDirty=false;pppDefaultsBurstDirty=false;renderPPPDefaults();put('pppoe-defaults-status','Saved for new servers. Existing servers are unchanged.')}finally{pppDefaultsBusy=false;renderPPPDefaults()}
++ try{const view=await configRequest                 ('/api/pppoe/defaults/save',{revision:pppDefaultsEditRevision,pool_revision:ipPools.revision,pools,dns,auth_protocol,thread_count,...bursts});pppDefaultsView=view;pppDefaultsEditRevision=view.revision;pppDefaultsReady=true;pppDefaultsDirty=false;pppDefaultsPoolsDirty=false;pppDefaultsDNSDirty=false;pppDefaultsThreadsDirty=false;pppDefaultsBurstDirty=false;pppDefaultsAuthDirty=false;renderPPPDefaults();put('pppoe-defaults-status','Saved for new servers. Existing servers are unchanged.')}finally{pppDefaultsBusy=false;renderPPPDefaults()}
+ }
+ async function resetPPPDefaults(){
+  if(pppDefaultsBusy)return;if(!pppDefaultsReady||!ipPoolsReady)throw Error('Reload defaults and IP pools before resetting.');
+  pppDefaultsBusy=true;renderPPPDefaults();
+- try{const view=await configRequest                 ('/api/pppoe/defaults/save',{revision:pppDefaultsEditRevision,pool_revision:ipPools.revision,pools:null});pppDefaultsView=view;pppDefaultsEditRevision=view.revision;pppDefaultsReady=true;pppDefaultsPoolsDirty=false;pppDefaultsDirty=pppDefaultsDNSDirty||pppDefaultsThreadsDirty||pppDefaultsBurstDirty}finally{pppDefaultsBusy=false;renderPPPDefaults();if(pppDefaultsDNSDirty||pppDefaultsThreadsDirty||pppDefaultsBurstDirty)put('pppoe-defaults-status','Shared pool pair selected. Unsaved defaults remain.')}
++ try{const view=await configRequest                 ('/api/pppoe/defaults/save',{revision:pppDefaultsEditRevision,pool_revision:ipPools.revision,pools:null});pppDefaultsView=view;pppDefaultsEditRevision=view.revision;pppDefaultsReady=true;pppDefaultsPoolsDirty=false;pppDefaultsDirty=pppDefaultsDNSDirty||pppDefaultsThreadsDirty||pppDefaultsBurstDirty||pppDefaultsAuthDirty}finally{pppDefaultsBusy=false;renderPPPDefaults();if(pppDefaultsDNSDirty||pppDefaultsThreadsDirty||pppDefaultsBurstDirty||pppDefaultsAuthDirty)put('pppoe-defaults-status','Shared pool pair selected. Unsaved defaults remain.')}
+ }
+ function renderPPPEditorPoolOptions(){
+  for(const [kind,key] of [['local','local_pool'],['remote','remote_pool']]){const picker=byId('pppoe-'+kind+'-pool')                     ;renderPPPEnabledPoolPicker(picker,pppEditorPools?.[kind==='local'?'local_id':'remote_id']||0,kind,pppSelectedServer!==0);picker.disabled=pppSelectedServer!==0||!pppPoolEligibilityReady();picker.required=pppSelectedServer===0;(serverField(key)                    ).readOnly=true;updatePPPPoolDisplay(kind,key)}
+@@ -934,7 +937,7 @@
+  if(pppDefaultsDirty)throw Error('Save defaults before updating all server drafts.');
+  if(!pppServerForm.hidden)throw Error('Close the server editor before updating all drafts.');
+  pppDefaultsBusy=true;pppBusy=true;renderPPPDefaults();renderPPPServers();let message='';
+- try{const result=await configRequest                                ('/api/pppoe/defaults/update-all',{revision:pppDefaultsView.revision,pool_revision:ipPools.revision,ppp_revision:pppView.revision});pppView=result.pppoe;pppPlan=null;renderPPPView();message=result.updated+' server drafts updated: local/remote pools, DNS and thread count. Running servers are unchanged. Review activation separately.'}finally{pppDefaultsBusy=false;pppBusy=false;renderPPPDefaults();renderPPPServers();if(message)put('pppoe-defaults-status',message)}
++ try{const result=await configRequest                                ('/api/pppoe/defaults/update-all',{revision:pppDefaultsView.revision,pool_revision:ipPools.revision,ppp_revision:pppView.revision});pppView=result.pppoe;pppPlan=null;renderPPPView();message=result.updated+' server drafts updated: local/remote pools, DNS, thread count and authentication protocol. Running servers are unchanged. Review activation separately.'}finally{pppDefaultsBusy=false;pppBusy=false;renderPPPDefaults();renderPPPServers();if(message)put('pppoe-defaults-status',message)}
+ }
+ byId('pppoe-defaults-update-all').addEventListener('click',async()=>{try{await updateAllPPPDefaultDrafts()}catch(error){if(!dashboardIsPause(error))put('pppoe-defaults-status',(error         ).message)}});
+ 
+@@ -2276,13 +2279,14 @@
+  try{await loadPPP();await Promise.all([loadPPPDefaults(),loadIPPools(),loadVLANs(),headerSummary()]);renderPPPBulkInterfaces();(byId('pppoe-bulk-create-editor')                      ).open=true;byId('pppoe-bulk-interface-filter').focus()}
+  catch(error){put('pppoe-bulk-create-status',(error         ).message)}
+ }
+-function pppBulkFingerprint(s          ){return JSON.stringify([s.id,s.revision,s.applied_revision,s.disabled,s.interface,s.name,s.local_pool,s.remote_pool,s.dns,s.service_mode,s.service_name,s.thread_count,s.sid_uppercase,s.pool_override,s.burst_defaults])}
+-function pppBulkEditPayload(s          ,patch             ){return {id:s.id,name:s.name,interface:s.interface,local_pool:s.local_pool,remote_pool:s.remote_pool,service_mode:s.service_mode,service_name:s.service_name,dns:s.dns,...(s.thread_count!==undefined?{thread_count:s.thread_count}:{}),...(s.sid_uppercase!==undefined?{sid_uppercase:s.sid_uppercase}:{}),...(s.pool_override?{pool_override:{...s.pool_override}}:{}),...patch}}
++function pppBulkFingerprint(s          ){return JSON.stringify([s.id,s.revision,s.applied_revision,s.disabled,s.interface,s.name,s.local_pool,s.remote_pool,s.dns,s.service_mode,s.service_name,s.thread_count,s.auth_protocol,s.sid_uppercase,s.pool_override,s.burst_defaults])}
++function pppBulkEditPayload(s          ,patch             ){return {id:s.id,name:s.name,interface:s.interface,local_pool:s.local_pool,remote_pool:s.remote_pool,service_mode:s.service_mode,service_name:s.service_name,auth_protocol:s.auth_protocol||'both',dns:s.dns,...(s.thread_count!==undefined?{thread_count:s.thread_count}:{}),...(s.sid_uppercase!==undefined?{sid_uppercase:s.sid_uppercase}:{}),...(s.pool_override?{pool_override:{...s.pool_override}}:{}),...patch}}
+ function readPPPBulkPatch()             {
+  const field=(key       )=>(pppBulkEditForm.elements.namedItem(key)                                      ).value.trim(),patch             ={};
+  if(field('dns'))patch.dns=normalizePPPDefaultDNS(field('dns'));
+  if(field('threads')){if(!/^\d+$/.test(field('threads'))||Number(field('threads'))<1||Number(field('threads'))>256)throw Error('Threads must be 1–256.');patch.thread_count=Number(field('threads'))}
+  const mode=field('service_mode');if(mode!=='keep'){if(!['any','blank','named','blank_named'].includes(mode))throw Error('Invalid service mode');patch.service_mode=mode;patch.service_name=(mode==='named'||mode==='blank_named')?field('service_name'):'';if(mode==='named'&&!/^[a-zA-Z0-9_.:@ -]{1,64}$/.test(patch.service_name))throw Error('Enter a valid service name.');if(mode==='blank_named'&&!pppServiceNamesValid(patch.service_name))throw Error('Enter 1–16 distinct comma-separated service names (1–64 plain characters each).')}
++ const auth=field('auth_protocol');if(auth!=='keep'){if(!['pap','chap','both'].includes(auth))throw Error('Choose PAP, CHAP or both.');patch.auth_protocol=auth}
+  const mac=field('mac');if(mac!=='keep'){if(!['upper','lower'].includes(mac))throw Error('Invalid MAC format');patch.sid_uppercase=mac==='upper'}
+  if(!Object.keys(patch).length)throw Error('Choose at least one setting to change.');return patch;
+ }
+@@ -2306,7 +2310,7 @@
+   let revision=fresh.revision;pppView=fresh;
+   for(const name of selected){
+    put('pppoe-bulk-create-status',`Saving ${created.length+1} of ${selected.length}: ${name}…`);
+-   const server={id:0,name:'PPPoE-'+name,interface:name,local_pool:local.range,remote_pool:remote.range,pool_override:{...pair},dns:defaults.dns||'1.1.1.1,9.9.9.9',thread_count:defaults.thread_count??8,burst_defaults:{padi_limit:defaults.padi_limit??10,max_starting:defaults.max_starting??5},service_mode:'any',service_name:'',sid_uppercase:true};
++   const server={id:0,name:'PPPoE-'+name,interface:name,local_pool:local.range,remote_pool:remote.range,pool_override:{...pair},dns:defaults.dns||'1.1.1.1,9.9.9.9',thread_count:defaults.thread_count??8,auth_protocol:defaults.auth_protocol||'both',burst_defaults:{padi_limit:defaults.padi_limit??10,max_starting:defaults.max_starting??5},service_mode:'any',service_name:'',sid_uppercase:true};
+    const result=await configRequest         ('/api/pppoe/save-server',{revision,pool_revision:pools.revision,server});
+    if(!result.servers.some(s=>s.interface===name&&s.applied_revision===0&&s.disabled))throw Error('Draft save needs verification; do not retry automatically.');
+    pppView=result;revision=result.revision;created.push(name);pppBulkInterfaces.delete(name);
+@@ -3337,3 +3341,89 @@
+   else if(/^fiber\s*net\s*lb$/i.test(value))element.classList.add('bng-sidebar-brand');
+  }
+ })();
++
++pppDefaultsAuth.addEventListener('change',()=>{pppDefaultsDirty=true;pppDefaultsAuthDirty=true;put('pppoe-defaults-status','Unsaved authentication default. Existing servers stay unchanged.');renderPPPDefaults()});
++
++// Presentation only: no requests, stored configuration changes or polling.
++const dashboardTableTools = (() => {
++ const states=new WeakMap(),queued=new Set(),collator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
++ let frame=0,watching=false;
++ const root=document.body;
++ function visible(table){return !document.hidden&&table.isConnected&&!table.closest('[hidden]')&&!table.closest('dialog:not([open])')&&table.getClientRects().length>0}
++ function label(cell){
++  if(cell.dataset.dashboardTableLabel)return cell.dataset.dashboardTableLabel;
++  const copy=cell.cloneNode(true);for(const input of copy.querySelectorAll('input,select,small,[aria-hidden=true]'))input.remove();
++  return (cell.dataset.tuningSortLabel||copy.textContent||'').replace(/[↕↑↓!]/g,'').replace(/\s+/g,' ').trim();
++ }
++ function cellText(cell){
++  if(!cell)return '';
++  const fields=Array.from(cell.querySelectorAll('input,select,textarea'));
++  if(fields.length)return fields.map(input=>input.type==='password'?'Hidden':input.type==='checkbox'?(input.checked?'Enabled':'Disabled'):input.tagName==='SELECT'?(input.selectedOptions[0]?.textContent||input.value):input.value).join(' ').trim();
++  return (cell.textContent||'').replace(/\s+/g,' ').trim();
++ }
++ function value(raw){
++  const text=String(raw).trim();if(!text||/^(?:—|–|-|n\/a|unavailable|waiting(?:.*)?)$/i.test(text))return {text,missing:true};
++  const number=text.match(/^([+-]?[\d,]+(?:\.\d+)?)\s*(%|[kmgt]?bps|[kmgt]?b|[kmgt]?ib|bytes|ms|us|s|hz|[kmg]hz)?(?:\s|$)/i);
++  if(number){const factors={'':1,'%':1,b:1,kb:1e3,mb:1e6,gb:1e9,tb:1e12,kib:1024,mib:1048576,gib:1073741824,tib:1099511627776,bytes:1,bps:1,kbps:1e3,mbps:1e6,gbps:1e9,tbps:1e12,us:1e-6,ms:1e-3,s:1,hz:1,khz:1e3,mhz:1e6,ghz:1e9};const n=Number(number[1].replace(/,/g,''))*factors[(number[2]||'').toLowerCase()];if(Number.isFinite(n))return {text,number:n,missing:false}}
++  return {text,missing:false};
++ }
++ function compare(a,b,direction){if(a.missing||b.missing)return a.missing===b.missing?0:a.missing?1:-1;const result=a.number!==undefined&&b.number!==undefined?a.number-b.number:collator.compare(a.text,b.text);return direction==='descending'?-result:result}
++ function matches(text,query){return !query||String(text).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())}
++ function watch(){if(!document.hidden&&!watching){observer.observe(root,{subtree:true,childList:true,characterData:true});watching=true}}
++ function pause(){observer.disconnect();watching=false;if(frame)cancelAnimationFrame(frame);frame=0;queued.clear()}
++ function stateFor(table){let state=states.get(table);if(!state){state={filters:new Map(),sort:null};states.set(table,state)}return state}
++ function nativeSort(cell){return Array.from(cell.querySelectorAll('button')).some(button=>!button.hasAttribute('data-dashboard-table-sort')&&!/^(?:!|help)$/i.test(button.textContent.trim()))}
++ function configure(table){
++  const head=table.tHead,header=head?.rows[0];if(!head||!header||!header.cells.length)return;
++  const headers=Array.from(header.cells),state=stateFor(table);table.classList.add('dashboard-table-ready');
++  // Online Users, QOS and Torch already implement their full column controls.
++  const existing=head.querySelectorAll('input:not([data-dashboard-table-find])');
++  if(existing.length>=Math.max(1,headers.length-1))return;
++  for(const cell of headers){
++   const name=label(cell);if(!name)continue;cell.dataset.dashboardTableLabel=name;
++   if(nativeSort(cell)||cell.querySelector('input,select')||/^actions?$/i.test(name))continue;
++   if(!cell.querySelector('[data-dashboard-table-sort]')){
++    const button=document.createElement('button');button.type='button';button.className='dashboard-table-sort';button.dataset.dashboardTableSort='true';button.append(...Array.from(cell.childNodes));
++    const arrow=document.createElement('span');arrow.className='dashboard-table-arrow';arrow.setAttribute('aria-hidden','true');button.append(arrow);cell.append(button);
++    button.addEventListener('click',()=>{const previous=state.sort;state.sort={column:name,direction:previous?.column===name&&previous.direction==='ascending'?'descending':'ascending'};schedule(table)});
++   }
++   const active=state.sort?.column===name;cell.setAttribute('aria-sort',active?state.sort.direction:'none');const button=cell.querySelector('[data-dashboard-table-sort]');button.setAttribute('aria-label','Sort '+name+' '+(active&&state.sort.direction==='ascending'?'descending':'ascending'));button.querySelector('.dashboard-table-arrow').textContent=active?(state.sort.direction==='ascending'?'↑':'↓'):'↕';
++  }
++  let filters=head.querySelector('[data-dashboard-table-filters]');
++  if(!filters||filters.cells.length!==headers.length||Array.from(filters.cells).some((cell,i)=>cell.dataset.dashboardTableKey!==label(headers[i]))){
++   filters?.remove();filters=document.createElement('tr');filters.className='dashboard-table-filters';filters.dataset.dashboardTableFilters='true';
++   headers.forEach((header,index)=>{
++    const name=label(header),cell=document.createElement('th'),input=document.createElement('input');cell.dataset.dashboardTableKey=name;cell.scope='col';input.type='search';input.autocomplete='off';input.maxLength=128;input.placeholder=name?'Find…':'—';input.disabled=!name;input.dataset.dashboardTableFind='true';input.setAttribute('aria-label','Find '+(name||'column '+(index+1)));input.title='Filters rows currently loaded in this table.';input.value=state.filters.get(name)||'';
++    cell.hidden=header.hidden;input.addEventListener('input',()=>{state.filters.set(name,input.value);schedule(table)});input.addEventListener('click',event=>event.stopPropagation());cell.append(input);filters.append(cell);
++   });head.append(filters);
++  }
++  headers.forEach((header,i)=>{filters.cells[i].hidden=header.hidden});
++  apply(table,headers,state);
++ }
++ function apply(table,headers,state){
++  for(const body of table.tBodies){
++   const rows=Array.from(body.rows).filter(row=>!row.hasAttribute('data-dashboard-table-empty'));
++   const data=rows.filter(row=>row.cells.length===headers.length&&!Array.from(row.cells).some(cell=>cell.colSpan>1));
++   let count=0;for(const row of data){const match=headers.every((cell,i)=>matches(cellText(row.cells[i]),state.filters.get(label(cell))||''));row.classList.toggle('dashboard-table-filtered-out',!match);if(match)count++}
++   const column=state.sort?headers.findIndex(cell=>label(cell)===state.sort.column):-1;
++   // Preserve focused row inputs and event handlers. Native sorters retain
++   // control of their own columns; saved model arrays are never reordered.
++   if(column>=0&&!body.contains(document.activeElement)){
++    const sorted=data.map((row,index)=>({row,index,value:value(cellText(row.cells[column]))})).sort((a,b)=>compare(a.value,b.value,state.sort.direction)||a.index-b.index).map(item=>item.row);
++    const order=[...sorted,...rows.filter(row=>!data.includes(row))];if(order.some((row,i)=>row!==rows[i]))body.append(...order);
++   }
++   const empty=body.querySelector('[data-dashboard-table-empty]');if(data.length&&!count){if(!empty){const row=document.createElement('tr'),cell=document.createElement('td');row.dataset.dashboardTableEmpty='true';cell.colSpan=headers.length;cell.textContent='No rows match the column filters.';row.append(cell);body.append(row)}}else empty?.remove();
++  }
++ }
++ function flush(){frame=0;observer.disconnect();watching=false;try{const tables=Array.from(queued);queued.clear();for(const table of tables)if(visible(table))configure(table)}finally{watch()}}
++ function schedule(table){if(document.hidden)return;if(table)queued.add(table);else for(const item of document.querySelectorAll('table'))if(visible(item))queued.add(item);if(queued.size&&!frame)frame=requestAnimationFrame(flush)}
++ const observer=new MutationObserver(records=>{
++  for(const record of records){const target=record.target.nodeType===1?record.target:record.target.parentElement;const table=target?.closest('table');if(table){if(visible(table))schedule(table);continue}for(const node of record.addedNodes){if(node.nodeType===1&&(node.matches('table')||node.querySelector('table'))){schedule();break}}}
++ });
++ document.addEventListener('click',event=>{const cell=event.target.closest?.('th');if(cell&&event.target.closest('button')&&!event.target.closest('[data-dashboard-table-sort]')){const table=cell.closest('table'),state=states.get(table);if(state)state.sort=null}schedule()});
++ document.addEventListener('input',event=>{const table=event.target.closest?.('table');if(table)schedule(table)});
++ document.addEventListener('visibilitychange',()=>{if(document.hidden)pause();else{watch();schedule()}});
++ window.addEventListener('dashboard-tab-change',()=>schedule());window.addEventListener('pagehide',pause);window.addEventListener('pageshow',()=>{watch();schedule()});
++ watch();schedule();return {value,compare,matches,pause,schedule};
++})();
++
+--- a/web/index.html
++++ b/web/index.html
+@@ -71,16 +71,16 @@
+ <p id="pppoe-status" role="status">Loading…</p>
+ <section class="panel" id="pppoe-servers-view" role="tabpanel" aria-labelledby="pppoe-servers-tab">
+ <div class="section-title"><h2>Servers</h2><button type="button" id="pppoe-new-server">Add server</button><button type="button" id="pppoe-bulk-open">Add multiple servers</button></div>
+-<details class="pppoe-defaults"><summary>New server defaults</summary><form id="pppoe-defaults-form"><div class="fields"><label>Local IP pool<select id="pppoe-default-local-pool" required disabled><option value="">Choose a pool</option></select></label><label>Remote IP pool<select id="pppoe-default-remote-pool" required disabled><option value="">Choose a pool</option></select></label><label>DNS servers<input id="pppoe-default-dns" required maxlength="64" placeholder="1.1.1.1,9.9.9.9" aria-label="Default DNS servers" disabled></label><label>Thread count<input id="pppoe-default-threads" type="number" min="1" max="256" step="1" required aria-label="Default thread count" disabled></label><label>PADI limit / second<input id="pppoe-default-padi" type="number" min="0" max="10000" step="1" required disabled></label><label>Concurrent session starts<input id="pppoe-default-starting" type="number" min="0" max="8192" step="1" required disabled></label></div><div class="setup-actions"><button type="submit" id="pppoe-defaults-save" disabled>Save defaults</button><button type="button" id="pppoe-defaults-update-all" disabled>Update all server drafts</button><button type="button" id="pppoe-defaults-reset" disabled>Use shared pair</button><small>PADI and start limits apply to new server drafts; 0 means unlimited. Update all server drafts copies pools, DNS and threads only. Activation is separate.</small></div><p id="pppoe-defaults-status" role="status">Loading defaults…</p></form></details>
++<details class="pppoe-defaults"><summary>New server defaults</summary><form id="pppoe-defaults-form"><div class="fields"><label>Local IP pool<select id="pppoe-default-local-pool" required disabled><option value="">Choose a pool</option></select></label><label>Remote IP pool<select id="pppoe-default-remote-pool" required disabled><option value="">Choose a pool</option></select></label><label>DNS servers<input id="pppoe-default-dns" required maxlength="64" placeholder="1.1.1.1,9.9.9.9" aria-label="Default DNS servers" disabled></label><label>Authentication protocol<select id="pppoe-default-auth-protocol" disabled><option value="both">PAP + CHAP</option><option value="pap">PAP only</option><option value="chap">CHAP only</option></select></label><label>Thread count<input id="pppoe-default-threads" type="number" min="1" max="256" step="1" required aria-label="Default thread count" disabled></label><label>PADI limit / second<input id="pppoe-default-padi" type="number" min="0" max="10000" step="1" required disabled></label><label>Concurrent session starts<input id="pppoe-default-starting" type="number" min="0" max="8192" step="1" required disabled></label></div><div class="setup-actions"><button type="submit" id="pppoe-defaults-save" disabled>Save defaults</button><button type="button" id="pppoe-defaults-update-all" disabled>Update all server drafts</button><button type="button" id="pppoe-defaults-reset" disabled>Use shared pair</button><small>PADI and start limits apply to new server drafts; 0 means unlimited. Update all server drafts copies pools, DNS, threads and authentication protocol. Activation is separate.</small></div><p id="pppoe-defaults-status" role="status">Loading defaults…</p></form></details>
+ <p class="pppoe-note" id="pppoe-defaults-capability">Additional local ranges require an allocator compatibility upgrade.</p>
+-<details class="compact-editor" id="pppoe-bulk-create-editor"><summary>Create multiple server drafts</summary><p>Choose unused interfaces. Saved pools, DNS, threads, PADI and start defaults are copied into disabled drafts. Activation is separate.</p><div class="ppp-bulk-create-tools"><input type="search" id="pppoe-bulk-interface-filter" placeholder="Filter interfaces" aria-label="Filter interfaces"><button type="button" id="pppoe-bulk-select-interfaces">Select available</button><button type="button" id="pppoe-bulk-clear-interfaces">Clear</button></div><div id="pppoe-bulk-interfaces" class="ppp-bulk-interfaces" role="group" aria-label="Unused interfaces"></div><p id="pppoe-bulk-defaults-summary"></p><button type="button" id="pppoe-bulk-create">Create selected drafts</button><p id="pppoe-bulk-create-status" role="status"></p></details><div class="ppp-bulk-toolbar"><strong id="pppoe-bulk-selection-count">0 selected</strong><button type="button" data-ppp-bulk-action="edit" disabled>Edit</button><button type="button" data-ppp-bulk-action="enable" disabled>Enable</button><button type="button" data-ppp-bulk-action="disable" disabled>Disable</button><button type="button" data-ppp-bulk-action="review" disabled>Review</button><button type="button" data-ppp-bulk-action="delete" class="delete-action" disabled>Delete</button><button type="button" id="pppoe-bulk-clear-selection">Clear selection</button></div><dialog id="pppoe-bulk-dialog" aria-labelledby="pppoe-bulk-title"><h2 id="pppoe-bulk-title">Selected servers</h2><form id="pppoe-bulk-edit-form" hidden><div class="fields"><label>DNS servers<input name="dns" placeholder="Keep current"></label><label>Thread count<input name="threads" type="number" min="1" max="256" placeholder="Keep current"></label><label>Service mode<select name="service_mode"><option value="keep">Keep current</option><option value="any">Any service name</option><option value="blank">Without service name</option><option value="named">Named service</option><option value="blank_named">Blank or listed names</option></select></label><label>Service name(s)<input name="service_name" maxlength="1039" placeholder="Named: one name; Blank or listed: comma-separated"></label><label>MAC format<select name="mac"><option value="keep">Keep current</option><option value="upper">Uppercase</option><option value="lower">Lowercase</option></select></label></div><button type="submit">Review draft edits</button></form><div id="pppoe-bulk-review-rows"></div><p id="pppoe-bulk-summary" role="status"></p><label id="pppoe-bulk-ack-label" hidden><input type="checkbox" id="pppoe-bulk-ack"> I reviewed these servers and understand that live actions can disconnect their subscribers.</label><p id="pppoe-bulk-live-note" hidden>One live action runs at a time. The next server starts as soon as the previous operation completes. Keep this page open until the batch finishes; hiding the window is allowed. Completed changes remain if the batch stops.</p><div class="setup-actions"><button type="button" id="pppoe-bulk-close">Close</button><button type="button" id="pppoe-bulk-stop" hidden>Stop after current server</button><button type="button" id="pppoe-bulk-confirm" disabled>Confirm</button></div></dialog><div id="pppoe-server-table" class="scroll"><table class="pppoe-server-table"><thead><tr><th scope="col"><input type="checkbox" id="pppoe-bulk-select-all" aria-label="Select all PPPoE servers"></th><th data-pppoe-sort="name" aria-sort="none"><button type="button">Name <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="interface" aria-sort="none"><button type="button">Interface <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="local_pool" aria-sort="none"><button type="button">Local pool <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="remote_pool" aria-sort="none"><button type="button">Remote pool <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="service" aria-sort="none"><button type="button">Service <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="status" aria-sort="none"><button type="button">Status <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th>Actions</th></tr></thead><tbody id="pppoe-server-rows"></tbody></table></div>
++<details class="compact-editor" id="pppoe-bulk-create-editor"><summary>Create multiple server drafts</summary><p>Choose unused interfaces. Saved pools, DNS, threads, PADI and start defaults are copied into disabled drafts. Activation is separate.</p><div class="ppp-bulk-create-tools"><input type="search" id="pppoe-bulk-interface-filter" placeholder="Filter interfaces" aria-label="Filter interfaces"><button type="button" id="pppoe-bulk-select-interfaces">Select available</button><button type="button" id="pppoe-bulk-clear-interfaces">Clear</button></div><div id="pppoe-bulk-interfaces" class="ppp-bulk-interfaces" role="group" aria-label="Unused interfaces"></div><p id="pppoe-bulk-defaults-summary"></p><button type="button" id="pppoe-bulk-create">Create selected drafts</button><p id="pppoe-bulk-create-status" role="status"></p></details><div class="ppp-bulk-toolbar"><strong id="pppoe-bulk-selection-count">0 selected</strong><button type="button" data-ppp-bulk-action="edit" disabled>Edit</button><button type="button" data-ppp-bulk-action="enable" disabled>Enable</button><button type="button" data-ppp-bulk-action="disable" disabled>Disable</button><button type="button" data-ppp-bulk-action="review" disabled>Review</button><button type="button" data-ppp-bulk-action="delete" class="delete-action" disabled>Delete</button><button type="button" id="pppoe-bulk-clear-selection">Clear selection</button></div><dialog id="pppoe-bulk-dialog" aria-labelledby="pppoe-bulk-title"><h2 id="pppoe-bulk-title">Selected servers</h2><form id="pppoe-bulk-edit-form" hidden><div class="fields"><label>DNS servers<input name="dns" placeholder="Keep current"></label><label>Thread count<input name="threads" type="number" min="1" max="256" placeholder="Keep current"></label><label>Service mode<select name="service_mode"><option value="keep">Keep current</option><option value="any">Any service name</option><option value="blank">Without service name</option><option value="named">Named service</option><option value="blank_named">Blank or listed names</option></select></label><label>Service name(s)<input name="service_name" maxlength="1039" placeholder="Named: one name; Blank or listed: comma-separated"></label><label>Authentication protocol<select name="auth_protocol"><option value="keep">Keep current</option><option value="both">PAP + CHAP</option><option value="pap">PAP only</option><option value="chap">CHAP only</option></select></label><label>MAC format<select name="mac"><option value="keep">Keep current</option><option value="upper">Uppercase</option><option value="lower">Lowercase</option></select></label></div><button type="submit">Review draft edits</button></form><div id="pppoe-bulk-review-rows"></div><p id="pppoe-bulk-summary" role="status"></p><label id="pppoe-bulk-ack-label" hidden><input type="checkbox" id="pppoe-bulk-ack"> I reviewed these servers and understand that live actions can disconnect their subscribers.</label><p id="pppoe-bulk-live-note" hidden>One live action runs at a time. The next server starts as soon as the previous operation completes. Keep this page open until the batch finishes; hiding the window is allowed. Completed changes remain if the batch stops.</p><div class="setup-actions"><button type="button" id="pppoe-bulk-close">Close</button><button type="button" id="pppoe-bulk-stop" hidden>Stop after current server</button><button type="button" id="pppoe-bulk-confirm" disabled>Confirm</button></div></dialog><div id="pppoe-server-table" class="scroll"><table class="pppoe-server-table"><thead><tr><th scope="col"><input type="checkbox" id="pppoe-bulk-select-all" aria-label="Select all PPPoE servers"></th><th data-pppoe-sort="name" aria-sort="none"><button type="button">Name <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="interface" aria-sort="none"><button type="button">Interface <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="local_pool" aria-sort="none"><button type="button">Local pool <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="remote_pool" aria-sort="none"><button type="button">Remote pool <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="service" aria-sort="none"><button type="button">Service <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th data-pppoe-sort="status" aria-sort="none"><button type="button">Status <span class="pppoe-sort-arrow" aria-hidden="true">↕</span></button></th><th>Actions</th></tr></thead><tbody id="pppoe-server-rows"></tbody></table></div>
+ <form id="pppoe-server-form" class="pppoe-editor" hidden><h3 id="pppoe-server-editor-title">Add server</h3><div class="fields">
+ <label>Name<input name="name" required maxlength="64" placeholder="Subscriber server"></label>
+ <label>Interface<select name="interface" required><option value="">Choose Ethernet or VLAN</option></select></label>
+ <label>Local IP pool<select id="pppoe-local-pool" aria-label="Saved local IP pool"><option value="">Choose a pool</option></select><input name="local_pool" aria-label="Local IP range" hidden readonly><small id="pppoe-local-pool-hint">One server-side IP per session.</small></label>
+ <label>Remote IP pool<select id="pppoe-remote-pool" aria-label="Saved remote IP pool"><option value="">Choose a pool</option></select><input name="remote_pool" aria-label="Remote IP range" hidden readonly><small id="pppoe-remote-pool-hint">Subscriber IP addresses.</small></label>
+ <label>Service name<select name="service_mode"><option value="any">Any</option><option value="blank">Without a name</option><option value="named">Specific name</option><option value="blank_named">Blank or listed names</option></select></label><label id="pppoe-service-name-field" hidden>Service name(s)<input name="service_name" maxlength="64"></label>
+-<label>RADIUS MAC format<select name="sid_uppercase"><option value="true">Uppercase · AA:BB:CC:DD:EE:FF</option><option value="false">Lowercase · aa:bb:cc:dd:ee:ff</option></select><small>Match the MAC format stored in RADIUS.</small></label></div><details id="pppoe-advanced"><summary>DNS settings</summary><label>DNS servers<input name="dns" required placeholder="1.1.1.1,9.9.9.9"></label></details>
++<label>Authentication protocol<select name="auth_protocol"><option value="both">PAP + CHAP</option><option value="pap">PAP only</option><option value="chap">CHAP only</option></select><small>Draft only: the running build needs a separately approved server restart to activate a different method.</small></label><label>RADIUS MAC format<select name="sid_uppercase"><option value="true">Uppercase · AA:BB:CC:DD:EE:FF</option><option value="false">Lowercase · aa:bb:cc:dd:ee:ff</option></select><small>Match the MAC format stored in RADIUS.</small></label></div><details id="pppoe-advanced"><summary>DNS settings</summary><label>DNS servers<input name="dns" required placeholder="1.1.1.1,9.9.9.9"></label></details>
+ <p class="hint" id="pppoe-pool-scope">Pool choices are saved only for this new server.</p><div class="setup-actions"><button type="submit" id="pppoe-save-server">Save server</button><button type="button" id="pppoe-server-cancel">Cancel</button></div></form>
+ <pre id="pppoe-live-status" hidden></pre><p class="pppoe-note">Save keeps a draft. Review activation applies saved changes and restarts this server’s sessions.</p>
+ </section>
+--- a/web/style.css
++++ b/web/style.css
+@@ -831,3 +831,13 @@
+ #quick_set-panel .title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}#quick_set-panel .title h1{margin-right:auto}.quick-set-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.quick-set-grid .panel{min-width:0;padding:10px}.quick-set-grid h2{border-left:3px solid #e66b16;padding-left:7px;margin:0 0 8px}.quick-set-grid dl{display:grid;grid-template-columns:minmax(100px,.8fr) minmax(0,1.2fr);gap:5px 9px;margin:0 0 10px}.quick-set-grid dt{color:var(--muted)}.quick-set-grid dd{margin:0;overflow-wrap:anywhere}.quick-set-grid ul{padding-left:16px;overflow-wrap:anywhere}.quick-set-grid .setup-actions{display:flex;gap:5px;flex-wrap:wrap}#quick_set-panel details p{max-width:480px}@media(max-width:720px){.quick-set-grid{grid-template-columns:1fr}}
+ 
+ #radius_log-panel .setup-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}#radius_log-panel tr[data-result=reject] td{color:#b91c1c}#radius_log-panel tr[data-result=accept] td{color:#166534}#radius_log-panel td{white-space:nowrap}
++
++/* Data-table presentation controls: existing row handlers and model order stay intact. */
++.dashboard-table-sort{display:inline-flex;align-items:center;justify-content:center;gap:4px;width:100%;padding:0;border:0;background:transparent;color:inherit;font:inherit;font-weight:inherit;cursor:pointer;white-space:nowrap}
++.dashboard-table-sort:hover{color:#e56d0c}.dashboard-table-arrow{font-size:.9em;opacity:.7}
++.dashboard-table-ready>thead{position:sticky;top:0;z-index:4}
++.dashboard-table-ready>thead>tr>th{position:static!important;top:auto!important}
++.dashboard-table-filters input{box-sizing:border-box;display:block;width:100%;min-width:28px;max-width:100%;height:23px;min-height:23px;margin:0;padding:2px 4px;font:inherit;font-weight:400;background:#fff;color:#111;border:1px solid #d6d2ce;border-radius:4px}
++body.bng-design-preview main table>thead tr.dashboard-table-filters>th,.dashboard-table-filters>th{padding:3px 5px!important;background:#f6f3ef!important}
++.dashboard-table-filtered-out{display:none!important}
++[data-dashboard-table-empty] td{text-align:center!important;color:#666}
