@@ -1,0 +1,225 @@
+--- a/qos.go
++++ b/qos.go
+@@ -38,6 +38,7 @@
+ 	ASNMatch      string `json:"asn_match,omitempty"`
+ 	AddressListID int    `json:"address_list_id,omitempty"`
+ 	ListMatch     string `json:"list_match,omitempty"`
++	DSCP          string `json:"dscp,omitempty"`
+ 	TOS           string `json:"tos,omitempty"`
+ 	TOSMask       string `json:"tos_mask,omitempty"`
+ }
+@@ -157,7 +158,10 @@
+ 		if e := qosTOSValidate(&r); e != nil {
+ 			return s, e
+ 		}
+-		if r.TOS == "" && r.Subnet == "" && r.SrcAddress == "" && r.DstAddress == "" && r.ASN == "" && r.AddressListID == 0 && r.Protocol == "any" {
++		if e := qosDSCPValidate(&r); e != nil {
++			return s, e
++		}
++		if r.DSCP == "" && r.TOS == "" && r.Subnet == "" && r.SrcAddress == "" && r.DstAddress == "" && r.ASN == "" && r.AddressListID == 0 && r.Protocol == "any" {
+ 			return s, errors.New("Choose a subnet or a protocol; an empty rule is not allowed")
+ 		}
+ 		out[i] = r
+@@ -250,6 +254,9 @@
+ 		if r.DstPorts != "" {
+ 			parts = append(parts, p+" destination port "+r.DstPorts)
+ 		}
++	}
++	if r.DSCP != "" {
++		parts = append(parts, "IPv4 DSCP "+r.DSCP+" (ECN ignored)")
+ 	}
+ 	if r.TOS != "" {
+ 		parts = append(parts, qosTOSText(r))
+@@ -401,12 +408,12 @@
+ 	if _, e = rand.Read(bytes); e != nil {
+ 		return nil, e
+ 	}
+-	changes := []string{fmt.Sprintf("Enable %d bypass rules across all current and future PPPoE subscribers.", qosRuleCount(s)), "Within each rule, any selected condition can match (OR). Source and destination fields match only their selected direction. ToS matches the IPv4 packet byte at the download egress; other conditions remain independent (OR).", "Matching IPv4 downloads bypass subscriber shaping. Other traffic keeps RADIUS limits; upload is already unlimited.", "Apply takes effect without disconnecting subscribers. Rule counters reset on Apply. Rules are restored after reboot."}
++	changes := []string{fmt.Sprintf("Enable %d bypass rules across all current and future PPPoE subscribers.", qosRuleCount(s)), "Within each rule, any selected condition can match (OR). Source and destination fields match only their selected direction. DSCP matches the upper six IPv4 DS-field bits at download egress, ignoring ECN; other conditions remain independent (OR). Existing legacy byte matches remain unchanged until explicitly replaced.", "Matching IPv4 downloads bypass subscriber shaping. Other traffic keeps RADIUS limits; upload is already unlimited.", "Apply takes effect without disconnecting subscribers. Rule counters reset on Apply. Rules are restored after reboot."}
+ 	for _, r := range s.Rules {
+ 		if s.Enabled && r.Enabled {
+ 			changes = append(changes, r.Name+": "+qosMatchText(r))
+-			if r.TOS != "" {
+-				changes = append(changes, "ToS bypass trusts the packet marking; it is not proof of an application. A ToS 0 match includes ordinary best-effort traffic. No ToS values are rewritten.")
++			if r.DSCP != "" || r.TOS != "" {
++				changes = append(changes, "Bypass trusts the packet marking; it is not proof of an application. DSCP 0 includes ordinary best-effort traffic. No packet values are rewritten.")
+ 			}
+ 			if r.Subnet == "0.0.0.0/0" || r.SrcAddress == "0.0.0.0/0" || r.DstAddress == "0.0.0.0/0" {
+ 				changes = append(changes, "This /0 rule bypasses ALL IPv4 download shaping.")
+--- a/qos_sources.go
++++ b/qos_sources.go
+@@ -279,6 +279,9 @@
+ }
+ func qosRuleMatches(r QOSRule) []string {
+ 	out := []string{}
++	if r.DSCP != "" {
++		out = append(out, "ip dscp "+r.DSCP)
++	}
+ 	if r.TOS != "" {
+ 		out = append(out, fmt.Sprintf("@nh,8,8 & %s == %s", r.TOSMask, r.TOS))
+ 	}
+--- a/qos.ts
++++ b/qos.ts
+@@ -1,4 +1,4 @@
+-type QOSRule={id:number;name:string;enabled:boolean;subnet:string;protocol:string;ports:string;src_address?:string;dst_address?:string;src_ports?:string;dst_ports?:string;asn?:string;asn_match?:string;address_list_id?:number;list_match?:string;tos?:string;tos_mask?:string};
++type QOSRule={id:number;name:string;enabled:boolean;subnet:string;protocol:string;ports:string;src_address?:string;dst_address?:string;src_ports?:string;dst_ports?:string;asn?:string;asn_match?:string;address_list_id?:number;list_match?:string;dscp?:string;tos?:string;tos_mask?:string};
+ type QOSState={revision:number;enabled:boolean;rules:QOSRule[]};
+ type QOSView={draft:QOSState;applied:QOSState;csrf?:string;address_lists?:{id:number;name:string;disabled:boolean;ipv4:number}[];sources?:{key:string;label:string;ipv4:number;updated:string}[];runtime:{exists:boolean;error?:string;counters:{id:number;packets:number;bytes:number}[]}};
+ type QOSReview={token:string;revision:number;changes:string[];config:string};
+@@ -8,13 +8,15 @@
+ function qosBusySet(value:boolean){qosBusy=value;if(value&&typeof pauseQOSTraffic==='function')pauseQOSTraffic();for(const element of Array.from(byId('qos-panel').querySelectorAll('input,select,button')) as (HTMLInputElement|HTMLSelectElement|HTMLButtonElement)[])element.disabled=value;if(!value){qosProtocolChange();(byId('qos-apply') as HTMLButtonElement).disabled=!qosReview||!(byId('qos-ack') as HTMLInputElement).checked;if(typeof updateQOSTrafficVisibility==='function')updateQOSTrafficVisibility()}}
+ function qosProtocolChange(){const hasPorts=['tcp','udp'].includes(qosField('protocol').value);for(const name of ['ports','src_ports','dst_ports']){qosField(name).disabled=qosBusy||!hasPorts;if(!hasPorts)qosField(name).value=''}for(const id of ['qos-port-field','qos-src-port-field','qos-dst-port-field'])byId(id).hidden=id==='qos-port-field'&&!hasPorts;qosField('asn_match').disabled=qosBusy||!qosField('asn').value.trim();qosField('list_match').disabled=qosBusy||qosField('address_list_id').value==='0'}
+ function qosListOptions(selected=0){const select=qosField('address_list_id') as HTMLSelectElement;select.replaceChildren();const option=(id:number,label:string,disabled=false)=>{const o=document.createElement('option');o.value=String(id);o.textContent=label;o.disabled=disabled;select.append(o)};option(0,'None');for(const list of qosView?.address_lists||[])option(list.id,list.name+' · '+list.ipv4+' IPv4'+(list.disabled?' · disabled':''),list.disabled);if(selected&&!(qosView?.address_lists||[]).some(l=>l.id===selected))option(selected,'Missing list #'+selected,true);select.value=String(selected)}
+-function qosMatch(r:QOSRule){const parts:string[]=[];if(r.subnet)parts.push('Either IP: '+r.subnet);if(r.src_address)parts.push('Src: '+r.src_address);if(r.dst_address)parts.push('Dst: '+r.dst_address);if(r.asn)parts.push((r.asn_match||'either')+' IP: '+r.asn);if(r.address_list_id)parts.push((r.list_match||'either')+' IP: '+(qosView?.address_lists?.find(l=>l.id===r.address_list_id)?.name||'list #'+r.address_list_id));const p=r.protocol.toUpperCase();if(r.protocol==='icmp')parts.push('ICMP');if(['tcp','udp'].includes(r.protocol)){if(!r.ports&&!r.src_ports&&!r.dst_ports)parts.push(p+' · all ports');if(r.ports)parts.push(p+' either port: '+r.ports);if(r.src_ports)parts.push(p+' src-port: '+r.src_ports);if(r.dst_ports)parts.push(p+' dst-port: '+r.dst_ports)}if(r.tos)parts.push('ToS: '+r.tos+' / '+(r.tos_mask||'0xff'));return parts.join(' OR ')}
++function qosLegacyDSCPText(r:QOSRule){const value=Number(r.tos),mask=Number(r.tos_mask||'0xff');if(mask===252)return 'Previous DSCP '+(value>>2)+' (legacy)';if(mask===255)return 'Previous DSCP '+(value>>2)+' + ECN '+(value&3)+' (legacy)';return 'Previous packet-byte match '+r.tos+' / '+r.tos_mask+' (legacy)'}
++function qosDSCPFields(){const dscp=qosField('dscp').value.trim(),old=qosView?.draft.rules.find(r=>r.id===qosEditing);if(!dscp&&old?.tos&&!(qosField('remove_legacy') as HTMLInputElement).checked)return {tos:old.tos,tos_mask:old.tos_mask};return {dscp}}
++function qosMatch(r:QOSRule){const parts:string[]=[];if(r.subnet)parts.push('Either IP: '+r.subnet);if(r.src_address)parts.push('Src: '+r.src_address);if(r.dst_address)parts.push('Dst: '+r.dst_address);if(r.asn)parts.push((r.asn_match||'either')+' IP: '+r.asn);if(r.address_list_id)parts.push((r.list_match||'either')+' IP: '+(qosView?.address_lists?.find(l=>l.id===r.address_list_id)?.name||'list #'+r.address_list_id));const p=r.protocol.toUpperCase();if(r.protocol==='icmp')parts.push('ICMP');if(['tcp','udp'].includes(r.protocol)){if(!r.ports&&!r.src_ports&&!r.dst_ports)parts.push(p+' · all ports');if(r.ports)parts.push(p+' either port: '+r.ports);if(r.src_ports)parts.push(p+' src-port: '+r.src_ports);if(r.dst_ports)parts.push(p+' dst-port: '+r.dst_ports)}if(r.dscp)parts.push('DSCP: '+r.dscp);if(r.tos)parts.push(qosLegacyDSCPText(r));return parts.join(' OR ')}
+ function renderQOS(){if(!qosView)return;const d=qosView.draft,a=qosView.applied;qosListOptions(Number(qosField('address_list_id').value)||0);put('qos-sources',(qosView.sources||[]).map(v=>v.label+': '+v.ipv4.toLocaleString()+' IPv4 · '+new Date(v.updated).toLocaleString()).join(' | '));(byId('qos-enabled') as HTMLInputElement).checked=d.enabled;const body=byId('qos-rows');body.replaceChildren();for(const r of d.rules){const tr=document.createElement('tr');const live=a.rules.find(v=>v.id===r.id);const same=live&&JSON.stringify(live)===JSON.stringify(r)&&d.enabled===a.enabled;const counter=qosView.runtime.counters.find(c=>c.id===r.id);tr.append(text('td',r.name),text('td',qosMatch(r)),text('td',r.src_ports||'Any'),text('td',r.dst_ports||'Any'),text('td',same?(a.enabled&&r.enabled?'Applied · enabled':'Applied · disabled'):'Draft · '+(r.enabled?'enabled':'disabled')),text('td',same&&counter?counter.packets.toLocaleString()+' packets · '+(counter.bytes/1e6).toFixed(2)+' MB':'—'));(tr.children[5] as HTMLElement).dataset.qosNumber=same&&counter?String(counter.bytes):'';tr.dataset.qosRule=String(r.id);tr.dataset.qosApplied=String(!!same&&a.enabled&&r.enabled);(tr.children[5] as HTMLElement).dataset.qosCounter=String(r.id);const rateCell=text('td','—');rateCell.dataset.qosRate=String(r.id);rateCell.className='qos-live-rate';tr.append(rateCell);const cell=text('td','');cell.className='qos-actions';for(const [label,action] of [['Edit',()=>editQOS(r)],[r.enabled?'Disable':'Enable',()=>void changeQOS(r.id,'toggle')],['Delete',()=>void changeQOS(r.id,'delete')]] as [string,()=>void][]){const b=document.createElement('button');b.type='button';b.textContent=label;b.addEventListener('click',action);cell.append(b)}tr.append(cell);body.append(tr)}if(!d.rules.length){const tr=document.createElement('tr'),td=text('td','No bypass rules. Traffic follows RADIUS shaping.');td.setAttribute('colspan','8');tr.append(td);body.append(tr)}put('qos-state',qosView.runtime.error||('Applied: '+(a.enabled?a.rules.filter(r=>r.enabled).length:0)+' enabled rules · Draft '+d.revision+(d.revision!==a.revision?' · pending changes':' · applied')));put('qos-counter-note','Counters show the first matching applied rule and reset on Apply. Bypassed downloads are excluded from the subscriber VLAN queue counters.');if(typeof updateQOSTableView==='function')updateQOSTableView();if(typeof updateQOSTrafficVisibility==='function')updateQOSTrafficVisibility()}
+ async function loadQOS(){if(qosBusy)return;qosBusySet(true);try{qosView=await configRequest<QOSView>('/api/qos');if(qosView.csrf)csrf=qosView.csrf;renderQOS()}catch(e){if(dashboardIsPause(e))return;put('qos-status',(e as Error).message)}finally{qosBusySet(false)}}
+-function editQOS(r?:QOSRule){qosEditing=r?.id||0;for(const name of ['name','subnet','ports','src_address','dst_address','src_ports','dst_ports','asn','tos','tos_mask'] as const)qosField(name).value=r?.[name]||'';qosField('protocol').value=r?.protocol||'any';qosField('asn_match').value=r?.asn_match||'either';qosField('list_match').value=r?.list_match||'either';qosListOptions(r?.address_list_id||0);(qosField('enabled') as HTMLInputElement).checked=r?.enabled??true;(byId('qos-either-fields') as HTMLDetailsElement).open=!!(r?.subnet||r?.ports);put('qos-editor-title',r?'Edit bypass rule':'Add bypass rule');(byId('qos-editor') as HTMLDetailsElement).open=true;qosProtocolChange();qosField('name').focus()}
++function editQOS(r?:QOSRule){qosEditing=r?.id||0;for(const name of ['name','subnet','ports','src_address','dst_address','src_ports','dst_ports','asn','dscp'] as const)qosField(name).value=r?.[name]||'';qosField('protocol').value=r?.protocol||'any';byId('qos-legacy-dscp').hidden=!r?.tos;(qosField('remove_legacy') as HTMLInputElement).checked=false;put('qos-legacy-dscp-text',r?.tos?qosLegacyDSCPText(r)+'. Enter DSCP to replace this match, or keep the DSCP field blank to retain it.':'');qosField('asn_match').value=r?.asn_match||'either';qosField('list_match').value=r?.list_match||'either';qosListOptions(r?.address_list_id||0);(qosField('enabled') as HTMLInputElement).checked=r?.enabled??true;(byId('qos-either-fields') as HTMLDetailsElement).open=!!(r?.subnet||r?.ports);put('qos-editor-title',r?'Edit bypass rule':'Add bypass rule');(byId('qos-editor') as HTMLDetailsElement).open=true;qosProtocolChange();qosField('name').focus()}
+ async function saveQOS(next:QOSState){if(!qosView)return;const d=await configRequest<QOSState>('/api/qos/save',next);qosView.draft=d;qosReview=null;renderQOS();put('qos-status','Draft saved. Review and Apply to change live traffic.')}
+ async function changeQOS(id:number,action:'toggle'|'delete'){if(qosBusy||!qosView)return;qosBusySet(true);try{const d=qosView.draft;const rules=action==='delete'?d.rules.filter(r=>r.id!==id):d.rules.map(r=>r.id===id?{...r,enabled:!r.enabled}:r);await saveQOS({...d,rules});if(qosEditing===id){qosEditing=0;(byId('qos-editor') as HTMLDetailsElement).open=false}}catch(e){if(dashboardIsPause(e))return;put('qos-status',(e as Error).message)}finally{qosBusySet(false)}}
+-qosForm.addEventListener('submit',async event=>{event.preventDefault();if(qosBusy||!qosView)return;qosBusySet(true);try{const d=qosView.draft;const rule:QOSRule={id:qosEditing||Math.max(0,...d.rules.map(r=>r.id))+1,name:qosField('name').value,tos:qosField('tos').value,tos_mask:qosField('tos_mask').value,subnet:qosField('subnet').value,protocol:qosField('protocol').value,ports:qosField('ports').value,src_address:qosField('src_address').value,dst_address:qosField('dst_address').value,src_ports:qosField('src_ports').value,dst_ports:qosField('dst_ports').value,asn:qosField('asn').value,asn_match:qosField('asn_match').value,address_list_id:Number(qosField('address_list_id').value),list_match:qosField('list_match').value,enabled:(qosField('enabled') as HTMLInputElement).checked};const rules=qosEditing?d.rules.map(r=>r.id===qosEditing?rule:r):[...d.rules,rule];await saveQOS({...d,rules});qosEditing=0;qosForm.reset();(byId('qos-editor') as HTMLDetailsElement).open=false}catch(e){if(dashboardIsPause(e))return;put('qos-status',(e as Error).message)}finally{qosBusySet(false)}});
++qosForm.addEventListener('submit',async event=>{event.preventDefault();if(qosBusy||!qosView)return;qosBusySet(true);try{const d=qosView.draft;const rule:QOSRule={id:qosEditing||Math.max(0,...d.rules.map(r=>r.id))+1,name:qosField('name').value,...qosDSCPFields(),subnet:qosField('subnet').value,protocol:qosField('protocol').value,ports:qosField('ports').value,src_address:qosField('src_address').value,dst_address:qosField('dst_address').value,src_ports:qosField('src_ports').value,dst_ports:qosField('dst_ports').value,asn:qosField('asn').value,asn_match:qosField('asn_match').value,address_list_id:Number(qosField('address_list_id').value),list_match:qosField('list_match').value,enabled:(qosField('enabled') as HTMLInputElement).checked};const rules=qosEditing?d.rules.map(r=>r.id===qosEditing?rule:r):[...d.rules,rule];await saveQOS({...d,rules});qosEditing=0;qosForm.reset();(byId('qos-editor') as HTMLDetailsElement).open=false}catch(e){if(dashboardIsPause(e))return;put('qos-status',(e as Error).message)}finally{qosBusySet(false)}});
+ qosField('protocol').addEventListener('change',qosProtocolChange);qosField('asn').addEventListener('input',qosProtocolChange);qosField('address_list_id').addEventListener('change',qosProtocolChange);
+ byId('qos-add').addEventListener('click',()=>editQOS());
+ byId('qos-cancel').addEventListener('click',()=>{qosEditing=0;qosForm.reset();(byId('qos-editor') as HTMLDetailsElement).open=false;qosProtocolChange()});
+--- a/web/index.html
++++ b/web/index.html
+@@ -16,16 +16,17 @@
+ <dialog id="qos-group-review-dialog"><h2>Review QOS groups</h2><p id="qos-group-review-count"></p><ul id="qos-group-review-changes"></ul><p id="qos-group-review-error" role="alert"></p><label class="check"><input id="qos-group-ack" type="checkbox">Apply these reviewed changes</label><div class="setup-actions"><button type="button" id="qos-group-review-cancel">Cancel</button><button type="button" id="qos-group-confirm" disabled>Apply</button></div></dialog>
+ <section id="qos-panel" role="tabpanel" aria-labelledby="qos-tab" hidden>
+ <div class="section-title"><div><h1>QOS</h1><p>Manage IPv4 download bypass rules. Upload remains unlimited.</p></div><button type="button" id="qos-refresh">Refresh</button></div><div id="qos-rules-view">
+-<section class="panel"><div class="qos-toolbar"><label class="qos-live-toggle"><input type="checkbox" id="qos-live" checked> Live traffic · 1s</label><small id="qos-live-status" role="status">Sampling…</small><label><input type="checkbox" id="qos-enabled"> Enable bypass rules</label><button type="button" id="qos-add">Add rule</button><button type="button" id="qos-review" class="primary-action">Review &amp; Apply</button><button type="button" id="qos-reset">Load applied rules</button></div><p id="qos-state" role="status">Loading QOS…</p><p>Match <strong>any condition (OR)</strong>: address, ASN, address list, ToS or protocol/port. Source and destination fields respect direction. Nonmatching traffic keeps its RADIUS limits.</p>
++<section class="panel"><div class="qos-toolbar"><label class="qos-live-toggle"><input type="checkbox" id="qos-live" checked> Live traffic · 1s</label><small id="qos-live-status" role="status">Sampling…</small><label><input type="checkbox" id="qos-enabled"> Enable bypass rules</label><button type="button" id="qos-add">Add rule</button><button type="button" id="qos-review" class="primary-action">Review &amp; Apply</button><button type="button" id="qos-reset">Load applied rules</button></div><p id="qos-state" role="status">Loading QOS…</p><p>Match <strong>any condition (OR)</strong>: address, ASN, address list, DSCP or protocol/port. Source and destination fields respect direction. Nonmatching traffic keeps its RADIUS limits.</p>
+ <div class="scroll"><table id="qos-table"><thead><tr><th scope="col" aria-sort="none"><button type="button" data-qos-sort="0">Name <span aria-hidden="true">↕</span></button></th><th scope="col" aria-sort="none"><button type="button" data-qos-sort="1">Bypass when any condition matches <span aria-hidden="true">↕</span></button></th><th scope="col" aria-sort="none"><button type="button" data-qos-sort="2">Src-port <span aria-hidden="true">↕</span></button></th><th scope="col" aria-sort="none"><button type="button" data-qos-sort="3">Dst-port <span aria-hidden="true">↕</span></button></th><th scope="col" aria-sort="none"><button type="button" data-qos-sort="4">Status <span aria-hidden="true">↕</span></button></th><th scope="col" aria-sort="none"><button type="button" data-qos-sort="5">Applied traffic <span aria-hidden="true">↕</span></button></th><th scope="col" aria-sort="none"><button type="button" data-qos-sort="6">Live download <span aria-hidden="true">↕</span></button></th><th scope="col" aria-sort="none"><button type="button" data-qos-sort="7">Actions <span aria-hidden="true">↕</span></button></th></tr><tr class="qos-column-filters"><th><input type="search" data-qos-find="0" aria-label="Find in Name" placeholder="Find…" maxlength="128"></th><th><input type="search" data-qos-find="1" aria-label="Find in Bypass when any condition matches" placeholder="Find…" maxlength="128"></th><th><input type="search" data-qos-find="2" aria-label="Find in Src-port" placeholder="Find…" maxlength="128"></th><th><input type="search" data-qos-find="3" aria-label="Find in Dst-port" placeholder="Find…" maxlength="128"></th><th><input type="search" data-qos-find="4" aria-label="Find in Status" placeholder="Find…" maxlength="128"></th><th><input type="search" data-qos-find="5" aria-label="Find in Applied traffic" placeholder="Find…" maxlength="128"></th><th><input type="search" data-qos-find="6" aria-label="Find in Live download" placeholder="Find…" maxlength="128"></th><th><input type="search" data-qos-find="7" aria-label="Find in Actions" placeholder="Find…" maxlength="128"></th></tr></thead><tbody id="qos-rows"></tbody></table></div><div class="qos-table-tools"><small id="qos-table-count" role="status"></small><button type="button" id="qos-clear-find">Clear filters</button></div><p id="qos-counter-note"></p></section>
+ <details class="compact-editor" id="qos-editor"><summary id="qos-editor-title">Add bypass rule</summary><form id="qos-form"><div class="fields qos-fields">
+ <label>Name<input name="name" maxlength="80" required placeholder="Rule name"></label><label>Protocol<select name="protocol"><option value="any">Any · no protocol condition</option><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select></label>
+-<label>ToS value<input name="tos" maxlength="4" placeholder="Any · e.g. 184 or 0xB8" autocomplete="off" spellcheck="false"></label><label>ToS mask<input name="tos_mask" maxlength="4" placeholder="0xFF · exact byte" autocomplete="off" spellcheck="false"></label>
++<label>DSCP<input name="dscp" type="number" min="0" max="63" step="1" placeholder="Any · e.g. 62" autocomplete="off"></label>
+ <label>Src-address<input name="src_address" placeholder="Any · IP or CIDR" maxlength="18"></label><label>Dst-address<input name="dst_address" placeholder="Any · IP or CIDR" maxlength="18"></label>
+ <label id="qos-src-port-field">Src-port · TCP/UDP<input name="src_ports" maxlength="256" placeholder="443,8080,10000-10100"></label><label id="qos-dst-port-field">Dst-port · TCP/UDP<input name="dst_ports" maxlength="256" placeholder="443,8080,10000-10100"></label>
+ <label>ASN<input name="asn" maxlength="12" placeholder="None · e.g. AS13335"></label><label>ASN matches<select name="asn_match"><option value="either">Either address</option><option value="source">Source address</option><option value="destination">Destination address</option></select></label>
+ <label>Address list<select name="address_list_id"><option value="0">None</option></select></label><label>Address list matches<select name="list_match"><option value="either">Either address</option><option value="source">Source address</option><option value="destination">Destination address</option></select></label></div>
+-<p class="qos-hint">ToS is the IPv4 8-bit DS field (0–255 or 0x00–0xFF), not a DSCP number. Mask 0xFF matches exactly; 0xFC ignores ECN (DSCP 46 = ToS 184 / 0xB8). Blank ToS adds no condition. Selected ToS is an OR condition, not a restriction on other matches. ToS 0 includes normal best-effort traffic. Applies to downloads only; packets are not remarked.</p>
++<div id="qos-legacy-dscp" hidden><p id="qos-legacy-dscp-text" role="status"></p><label><input name="remove_legacy" type="checkbox">Remove previous byte match</label></div>
++<p class="qos-hint">DSCP: 0–63. Blank adds no condition. ECN bits are ignored. DSCP 62 matches DS-field bytes 248–251. Conditions combine with OR. DSCP 0 includes best-effort traffic. This bypasses matching IPv4 downloads; it does not mark packets.</p>
+ <p class="qos-hint">Blank addresses add no condition. Blank ports match all ports of the selected TCP/UDP protocol. Conditions combine with OR: Src-address plus Dst-port bypasses either match.</p>
+ <details id="qos-either-fields"><summary>Either-side address / port</summary><div class="fields qos-fields"><label>Either IP subnet<input name="subnet" maxlength="18" placeholder="Optional · 192.0.2.0/24"></label><label id="qos-port-field" hidden>Either port<input name="ports" maxlength="256" placeholder="Optional · 443,8080"></label></div></details>
+ <p class="qos-hint">Manage saved lists in IP → Address lists. Review resolves IPv4 prefixes; Apply uses that exact snapshot. Review and Apply again to refresh ASN or list changes. Missing or disabled lists cannot be reviewed.</p>
+--- a/web/app.js
++++ b/web/app.js
+@@ -1223,13 +1223,13 @@
+ function qosBusySet(value        ){qosBusy=value;if(value&&typeof pauseQOSTraffic==='function')pauseQOSTraffic();for(const element of Array.from(byId('qos-panel').querySelectorAll('input,select,button'))                                                            )element.disabled=value;if(!value){qosProtocolChange();(byId('qos-apply')                     ).disabled=!qosReview||!(byId('qos-ack')                    ).checked;if(typeof updateQOSTrafficVisibility==='function')updateQOSTrafficVisibility()}}
+ function qosProtocolChange(){const hasPorts=['tcp','udp'].includes(qosField('protocol').value);for(const name of ['ports','src_ports','dst_ports']){qosField(name).disabled=qosBusy||!hasPorts;if(!hasPorts)qosField(name).value=''}for(const id of ['qos-port-field','qos-src-port-field','qos-dst-port-field'])byId(id).hidden=id==='qos-port-field'&&!hasPorts;qosField('asn_match').disabled=qosBusy||!qosField('asn').value.trim();qosField('list_match').disabled=qosBusy||qosField('address_list_id').value==='0'}
+ function qosListOptions(selected=0){const select=qosField('address_list_id')                     ;select.replaceChildren();const option=(id       ,label       ,disabled=false)=>{const o=document.createElement('option');o.value=String(id);o.textContent=label;o.disabled=disabled;select.append(o)};option(0,'None');for(const list of qosView?.address_lists||[])option(list.id,list.name+' · '+list.ipv4+' IPv4'+(list.disabled?' · disabled':''),list.disabled);if(selected&&!(qosView?.address_lists||[]).some(l=>l.id===selected))option(selected,'Missing list #'+selected,true);select.value=String(selected)}
+-function qosMatch(r        ){const parts         =[];if(r.subnet)parts.push('Either IP: '+r.subnet);if(r.src_address)parts.push('Src: '+r.src_address);if(r.dst_address)parts.push('Dst: '+r.dst_address);if(r.asn)parts.push((r.asn_match||'either')+' IP: '+r.asn);if(r.address_list_id)parts.push((r.list_match||'either')+' IP: '+(qosView?.address_lists?.find(l=>l.id===r.address_list_id)?.name||'list #'+r.address_list_id));const p=r.protocol.toUpperCase();if(r.protocol==='icmp')parts.push('ICMP');if(['tcp','udp'].includes(r.protocol)){if(!r.ports&&!r.src_ports&&!r.dst_ports)parts.push(p+' · all ports');if(r.ports)parts.push(p+' either port: '+r.ports);if(r.src_ports)parts.push(p+' src-port: '+r.src_ports);if(r.dst_ports)parts.push(p+' dst-port: '+r.dst_ports)}if(r.tos)parts.push('ToS: '+r.tos+' / '+(r.tos_mask||'0xff'));return parts.join(' OR ')}
++function qosMatch(r        ){const parts         =[];if(r.subnet)parts.push('Either IP: '+r.subnet);if(r.src_address)parts.push('Src: '+r.src_address);if(r.dst_address)parts.push('Dst: '+r.dst_address);if(r.asn)parts.push((r.asn_match||'either')+' IP: '+r.asn);if(r.address_list_id)parts.push((r.list_match||'either')+' IP: '+(qosView?.address_lists?.find(l=>l.id===r.address_list_id)?.name||'list #'+r.address_list_id));const p=r.protocol.toUpperCase();if(r.protocol==='icmp')parts.push('ICMP');if(['tcp','udp'].includes(r.protocol)){if(!r.ports&&!r.src_ports&&!r.dst_ports)parts.push(p+' · all ports');if(r.ports)parts.push(p+' either port: '+r.ports);if(r.src_ports)parts.push(p+' src-port: '+r.src_ports);if(r.dst_ports)parts.push(p+' dst-port: '+r.dst_ports)}if(r.dscp)parts.push('DSCP: '+r.dscp);if(r.tos)parts.push(qosLegacyDSCPText(r));return parts.join(' OR ')}
+ function renderQOS(){if(!qosView)return;const d=qosView.draft,a=qosView.applied;qosListOptions(Number(qosField('address_list_id').value)||0);put('qos-sources',(qosView.sources||[]).map(v=>v.label+': '+v.ipv4.toLocaleString()+' IPv4 · '+new Date(v.updated).toLocaleString()).join(' | '));(byId('qos-enabled')                    ).checked=d.enabled;const body=byId('qos-rows');body.replaceChildren();for(const r of d.rules){const tr=document.createElement('tr');const live=a.rules.find(v=>v.id===r.id);const same=live&&JSON.stringify(live)===JSON.stringify(r)&&d.enabled===a.enabled;const counter=qosView.runtime.counters.find(c=>c.id===r.id);tr.append(text('td',r.name),text('td',qosMatch(r)),text('td',r.src_ports||'Any'),text('td',r.dst_ports||'Any'),text('td',same?(a.enabled&&r.enabled?'Applied · enabled':'Applied · disabled'):'Draft · '+(r.enabled?'enabled':'disabled')),text('td',same&&counter?counter.packets.toLocaleString()+' packets · '+(counter.bytes/1e6).toFixed(2)+' MB':'—'));(tr.children[5]               ).dataset.qosNumber=same&&counter?String(counter.bytes):'';tr.dataset.qosRule=String(r.id);tr.dataset.qosApplied=String(!!same&&a.enabled&&r.enabled);(tr.children[5]               ).dataset.qosCounter=String(r.id);const rateCell=text('td','—');rateCell.dataset.qosRate=String(r.id);rateCell.className='qos-live-rate';tr.append(rateCell);const cell=text('td','');cell.className='qos-actions';for(const [label,action] of [['Edit',()=>editQOS(r)],[r.enabled?'Disable':'Enable',()=>void changeQOS(r.id,'toggle')],['Delete',()=>void changeQOS(r.id,'delete')]]                       ){const b=document.createElement('button');b.type='button';b.textContent=label;b.addEventListener('click',action);cell.append(b)}tr.append(cell);body.append(tr)}if(!d.rules.length){const tr=document.createElement('tr'),td=text('td','No bypass rules. Traffic follows RADIUS shaping.');td.setAttribute('colspan','8');tr.append(td);body.append(tr)}put('qos-state',qosView.runtime.error||('Applied: '+(a.enabled?a.rules.filter(r=>r.enabled).length:0)+' enabled rules · Draft '+d.revision+(d.revision!==a.revision?' · pending changes':' · applied')));put('qos-counter-note','Counters show the first matching applied rule and reset on Apply. Bypassed downloads are excluded from the subscriber VLAN queue counters.');if(typeof updateQOSTableView==='function')updateQOSTableView();if(typeof updateQOSTrafficVisibility==='function')updateQOSTrafficVisibility()}
+ async function loadQOS(){if(qosBusy)return;qosBusySet(true);try{qosView=await configRequest         ('/api/qos');if(qosView.csrf)csrf=qosView.csrf;renderQOS()}catch(e){if(dashboardIsPause(e))return;put('qos-status',(e         ).message)}finally{qosBusySet(false)}}
+-function editQOS(r         ){qosEditing=r?.id||0;for(const name of ['name','subnet','ports','src_address','dst_address','src_ports','dst_ports','asn','tos','tos_mask']         )qosField(name).value=r?.[name]||'';qosField('protocol').value=r?.protocol||'any';qosField('asn_match').value=r?.asn_match||'either';qosField('list_match').value=r?.list_match||'either';qosListOptions(r?.address_list_id||0);(qosField('enabled')                    ).checked=r?.enabled??true;(byId('qos-either-fields')                      ).open=!!(r?.subnet||r?.ports);put('qos-editor-title',r?'Edit bypass rule':'Add bypass rule');(byId('qos-editor')                      ).open=true;qosProtocolChange();qosField('name').focus()}
++function editQOS(r         ){qosEditing=r?.id||0;for(const name of ['name','subnet','ports','src_address','dst_address','src_ports','dst_ports','asn','dscp']         )qosField(name).value=r?.[name]||'';qosField('protocol').value=r?.protocol||'any';byId('qos-legacy-dscp').hidden=!r?.tos;(qosField('remove_legacy')                    ).checked=false;put('qos-legacy-dscp-text',r?.tos?qosLegacyDSCPText(r)+'. Enter DSCP to replace this match, or keep the DSCP field blank to retain it.':'');qosField('asn_match').value=r?.asn_match||'either';qosField('list_match').value=r?.list_match||'either';qosListOptions(r?.address_list_id||0);(qosField('enabled')                    ).checked=r?.enabled??true;(byId('qos-either-fields')                      ).open=!!(r?.subnet||r?.ports);put('qos-editor-title',r?'Edit bypass rule':'Add bypass rule');(byId('qos-editor')                      ).open=true;qosProtocolChange();qosField('name').focus()}
+ async function saveQOS(next         ){if(!qosView)return;const d=await configRequest          ('/api/qos/save',next);qosView.draft=d;qosReview=null;renderQOS();put('qos-status','Draft saved. Review and Apply to change live traffic.')}
+ async function changeQOS(id       ,action                  ){if(qosBusy||!qosView)return;qosBusySet(true);try{const d=qosView.draft;const rules=action==='delete'?d.rules.filter(r=>r.id!==id):d.rules.map(r=>r.id===id?{...r,enabled:!r.enabled}:r);await saveQOS({...d,rules});if(qosEditing===id){qosEditing=0;(byId('qos-editor')                      ).open=false}}catch(e){if(dashboardIsPause(e))return;put('qos-status',(e         ).message)}finally{qosBusySet(false)}}
+-qosForm.addEventListener('submit',async event=>{event.preventDefault();if(qosBusy||!qosView)return;qosBusySet(true);try{const d=qosView.draft;const rule        ={id:qosEditing||Math.max(0,...d.rules.map(r=>r.id))+1,name:qosField('name').value,tos:qosField('tos').value,tos_mask:qosField('tos_mask').value,subnet:qosField('subnet').value,protocol:qosField('protocol').value,ports:qosField('ports').value,src_address:qosField('src_address').value,dst_address:qosField('dst_address').value,src_ports:qosField('src_ports').value,dst_ports:qosField('dst_ports').value,asn:qosField('asn').value,asn_match:qosField('asn_match').value,address_list_id:Number(qosField('address_list_id').value),list_match:qosField('list_match').value,enabled:(qosField('enabled')                    ).checked};const rules=qosEditing?d.rules.map(r=>r.id===qosEditing?rule:r):[...d.rules,rule];await saveQOS({...d,rules});qosEditing=0;qosForm.reset();(byId('qos-editor')                      ).open=false}catch(e){if(dashboardIsPause(e))return;put('qos-status',(e         ).message)}finally{qosBusySet(false)}});
++qosForm.addEventListener('submit',async event=>{event.preventDefault();if(qosBusy||!qosView)return;qosBusySet(true);try{const d=qosView.draft;const rule        ={id:qosEditing||Math.max(0,...d.rules.map(r=>r.id))+1,name:qosField('name').value,...qosDSCPFields(),subnet:qosField('subnet').value,protocol:qosField('protocol').value,ports:qosField('ports').value,src_address:qosField('src_address').value,dst_address:qosField('dst_address').value,src_ports:qosField('src_ports').value,dst_ports:qosField('dst_ports').value,asn:qosField('asn').value,asn_match:qosField('asn_match').value,address_list_id:Number(qosField('address_list_id').value),list_match:qosField('list_match').value,enabled:(qosField('enabled')                    ).checked};const rules=qosEditing?d.rules.map(r=>r.id===qosEditing?rule:r):[...d.rules,rule];await saveQOS({...d,rules});qosEditing=0;qosForm.reset();(byId('qos-editor')                      ).open=false}catch(e){if(dashboardIsPause(e))return;put('qos-status',(e         ).message)}finally{qosBusySet(false)}});
+ qosField('protocol').addEventListener('change',qosProtocolChange);qosField('asn').addEventListener('input',qosProtocolChange);qosField('address_list_id').addEventListener('change',qosProtocolChange);
+ byId('qos-add').addEventListener('click',()=>editQOS());
+ byId('qos-cancel').addEventListener('click',()=>{qosEditing=0;qosForm.reset();(byId('qos-editor')                      ).open=false;qosProtocolChange()});
+@@ -2977,3 +2977,7 @@
+   else if(/^fiber\s*net\s*lb$/i.test(value))element.classList.add('bng-sidebar-brand');
+  }
+ })();
++
++function qosLegacyDSCPText(r        ){const value=Number(r.tos),mask=Number(r.tos_mask||'0xff');if(mask===252)return 'Previous DSCP '+(value>>2)+' (legacy)';if(mask===255)return 'Previous DSCP '+(value>>2)+' + ECN '+(value&3)+' (legacy)';return 'Previous packet-byte match '+r.tos+' / '+r.tos_mask+' (legacy)'}
++
++function qosDSCPFields(){const dscp=qosField('dscp').value.trim(),old=qosView?.draft.rules.find(r=>r.id===qosEditing);if(!dscp&&old?.tos&&!(qosField('remove_legacy')                    ).checked)return {tos:old.tos,tos_mask:old.tos_mask};return {dscp}}
+--- a/qos_dscp.go
++++ b/qos_dscp.go
+@@ -0,0 +1,21 @@
++package main
++
++import (
++ "errors"
++ "regexp"
++ "strconv"
++ "strings"
++)
++
++var qosDSCPValue = regexp.MustCompile(`^[0-9]{1,2}$`)
++
++func qosDSCPValidate(r *QOSRule) error {
++ r.DSCP=strings.TrimSpace(r.DSCP)
++ if r.DSCP=="" {return nil}
++ if r.TOS!="" || r.TOSMask!="" {return errors.New("Choose DSCP or retain the previous byte match; they cannot both be set")}
++ if !qosDSCPValue.MatchString(r.DSCP) {return errors.New("DSCP must be a whole number from 0–63")}
++ n,e:=strconv.Atoi(r.DSCP)
++ if e!=nil || n>63 {return errors.New("DSCP must be a whole number from 0–63")}
++ r.DSCP=strconv.Itoa(n)
++ return nil
++}
+--- a/qos_dscp_test.go
++++ b/qos_dscp_test.go
+@@ -0,0 +1,45 @@
++package main
++
++import (
++ "encoding/json"
++ "os"
++ "path/filepath"
++ "strings"
++ "testing"
++)
++
++func dscpRule(value string) QOSRule {return QOSRule{ID:1,Name:"DSCP bypass",Enabled:true,Protocol:"any",DSCP:value}}
++func TestQOSDSCPValidation(t *testing.T) {
++ for _,value:=range []string{"0","1","15","46","62","63"," 62 ","00"} {
++  s,e:=validateQOS(QOSState{Rules:[]QOSRule{dscpRule(value)}});if e!=nil {t.Fatal(value,e)}
++  if strings.ContainsAny(s.Rules[0].DSCP," \t") {t.Fatal("DSCP not normalized")}
++ }
++ for _,value:=range []string{"64","255","-1","6.2","0x3e","CS7","62;drop","1 2","NaN","000"} {
++  if _,e:=validateQOS(QOSState{Rules:[]QOSRule{dscpRule(value)}});e==nil {t.Fatal("Invalid DSCP accepted",value)}
++ }
++ r:=dscpRule("62");r.TOS="0x3e";r.TOSMask="0xff"
++ if _,e:=validateQOS(QOSState{Rules:[]QOSRule{r}});e==nil {t.Fatal("Conflicting byte and DSCP matches accepted")}
++}
++func TestQOSDSCPCompilationAndLegacyPreservation(t *testing.T) {
++ s,e:=validateQOS(QOSState{Enabled:true,Rules:[]QOSRule{dscpRule("62")}});if e!=nil {t.Fatal(e)}
++ script:=qosScript(s,false)
++ if !strings.Contains(script,"ip dscp 62 counter name rule_1 meta mark set 0x7a01 return") || strings.Contains(script,"@nh,8,8") || !strings.Contains(qosMatchText(s.Rules[0]),"DSCP 62 (ECN ignored)") {t.Fatal(script)}
++ legacy:=QOSState{Enabled:true,Rules:[]QOSRule{tosRule("0x3e","0xff")}}
++ legacy,e=validateQOS(legacy);if e!=nil{t.Fatal(e)};before,_:=json.Marshal(legacy);marker:=qosMarker(legacy)
++ legacy,e=validateQOS(legacy);after,_:=json.Marshal(legacy)
++ if e!=nil || string(before)!=string(after) || marker!=qosMarker(legacy) || !strings.Contains(qosScript(legacy,false),"@nh,8,8 & 0xff == 0x3e") {t.Fatal("Legacy DSCP 15 + ECN 2 silently changed")}
++ r:=dscpRule("62");r.Protocol="udp";r.DstPorts="443";s,e=validateQOS(QOSState{Rules:[]QOSRule{r}})
++ if e!=nil || len(qosRuleMatches(s.Rules[0]))!=2 {t.Fatal("DSCP must remain an independent OR condition",s,e)}
++}
++func TestQOSDSCPPersistence(t *testing.T) {
++ s,e:=validateQOS(QOSState{Enabled:true,Rules:[]QOSRule{dscpRule("0"),{ID:2,Name:"DSCP 62",Enabled:true,Protocol:"any",DSCP:"62"}}});if e!=nil{t.Fatal(e)}
++ raw,_:=json.Marshal(s);path:=filepath.Join(t.TempDir(),"dscp.json");os.WriteFile(path,raw,0600)
++ loaded,e:=loadQOS(path);if e!=nil || loaded.Rules[0].DSCP!="0" || loaded.Rules[1].DSCP!="62" || qosMarker(loaded)!=qosMarker(s) {t.Fatal(loaded,e)}
++}
++func TestExportQOSDSCPFixtures(t *testing.T) {
++ dir:=os.Getenv("ISP_DSCP_TEST_DIR");if dir=="" {t.Skip("Isolated fixture export only")};if e:=os.MkdirAll(dir,0700);e!=nil {t.Fatal(e)}
++ for name,value:=range map[string]string{"dscp62":"62","dscp0":"0","dscp63":"63"} {
++  s,e:=validateQOS(QOSState{Enabled:true,Rules:[]QOSRule{dscpRule(value)}});if e!=nil{t.Fatal(e)}
++  if e=os.WriteFile(filepath.Join(dir,name+".nft"),[]byte(qosScript(s,false)),0600);e!=nil{t.Fatal(e)}
++ }
++}
+--- a/qos_tos_test.go
++++ b/qos_tos_test.go
+@@ -48,10 +48,10 @@
+  loaded,err:=loadQOS(filepath.Join(e.state,"qos-draft.json"));if err!=nil || loaded.Rules[0].TOS!="0xb8" || loaded.Rules[0].TOSMask!="0xfc"{t.Fatal(loaded,err)}
+  if _,err=os.Stat(filepath.Join(e.state,"qos-applied.json"));!os.IsNotExist(err){t.Fatal("Draft activated bypass")}
+ }
+-func TestQOSTOSAssets(t *testing.T) {
++func TestQOSDSCPAssets(t *testing.T) {
+  html,e:=os.ReadFile("web/index.html");if e!=nil{t.Fatal(e)};js,e:=os.ReadFile("web/app.js");if e!=nil{t.Fatal(e)}
+- for _,name:=range []string{"tos","tos_mask"}{if strings.Count(string(html),"name=\""+name+"\"")!=1 || !strings.Contains(string(js),"qosField('"+name+"').value") {t.Fatal("Missing ToS control",name)}}
+- if !strings.Contains(string(html),"DSCP 46 = ToS 184") || !strings.Contains(string(js),"ToS: ") {t.Fatal("Missing ToS semantics")}
++ if strings.Count(string(html),`name="dscp"`)!=1 || strings.Contains(string(html),`name="tos"`) || strings.Contains(string(html),`name="tos_mask"`) || !strings.Contains(string(js),"qosDSCPFields()") {t.Fatal("DSCP selector missing or byte controls remain")}
++ if !strings.Contains(string(html),"DSCP 62 matches DS-field bytes 248–251") || !strings.Contains(string(js),"DSCP: ") {t.Fatal("Missing DSCP semantics")}
+ }
+ func TestExportQOSTOSFixtures(t *testing.T) {
+  dir:=os.Getenv("ISP_TOS_TEST_DIR");if dir=="" {t.Skip("Isolated fixture export only")};if e:=os.MkdirAll(dir,0700);e!=nil{t.Fatal(e)}
