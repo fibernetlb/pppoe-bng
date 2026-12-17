@@ -1,5 +1,5 @@
 # PPPoE BNG updates
 
-The v2026.12.17.5 signed update fixes [sequential RADIUS Apply and CoA readiness](RADIUS-APPLY-REPAIR.md). It also shows progress during Apply and distinguishes saved drafts from applied backup settings.
+The v2026.12.17.6 signed update restores the **Blank or listed names** option for PPPoE servers. See [configuration and rollout](SERVICE-NAME-RESTORE.md) and the [source patch](restore-pppoe-service-names.patch).
 
-See [sequential RADIUS setup and recovery](SEQUENTIAL-RADIUS.md) and the [source patch from v2026.12.17.4](radius-apply-repair.patch).
+The [RADIUS Apply repair](RADIUS-APPLY-REPAIR.md) remains included.
