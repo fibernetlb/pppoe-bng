@@ -1,0 +1,370 @@
+--- a/ppp_nas_reload.go
++++ b/ppp_nas_reload.go
+@@ -0,0 +1,123 @@
++package main
++
++import (
++ "context"
++ "crypto/rand"
++ "crypto/sha256"
++ "encoding/hex"
++ "encoding/json"
++ "errors"
++ "fmt"
++ "os"
++ "path/filepath"
++ "reflect"
++ "strconv"
++ "strings"
++ "time"
++)
++
++// Reload is deliberately separate from server activation. No start/stop/restart
++// command is permitted here, including rollback. Qualify new module builds first.
++const nasReloadModuleSHA = "eb40f2c91d3b5b2e88eaa876ef608bd9727e3d38fa43952c6e6b8fa235e64063"
++type nasReloadServer struct { ID int; Before, After, Process string; Mode uint32 }
++type nasReloadPlan struct { Servers []nasReloadServer }
++var nasReloadKeys = []string{"nas-identifier", "nas-ip-address", "bind", "server", "timeout", "max-try"}
++
++func nasReloadConfig(before string, o PPPOptions) (string,error) {
++ if o.AuthMode!="radius" { return "",errors.New("NAS reload requires the existing RADIUS authentication mode; authentication-module changes need separate server activation") }
++ values:=readINIValues(before)
++ if !strings.Contains(before,"/opt/isp-dashboard/accel-modules/libradius-dashboard.so\n") || values["dashboard-radius.shared"]!="1" {return "",errors.New("This server is not using the shared RADIUS module; no restart was attempted")}
++ old:=strings.Split(values["radius.server"],",")
++ if len(old)!=4 || old[1]!=o.Secret {return "",errors.New("Changing the RADIUS shared secret is not qualified for safe accounting reload; no restart was attempted")}
++ desired:=readINIValues(pppRadiusConfig(o))
++ enabled:=values["radius.dae-server"]!=""
++ if enabled!=o.CoA {return "",errors.New("Changing CoA enablement requires a separate supported migration; no restart was attempted")}
++ if enabled && (values["radius.dae-server"]!=fmt.Sprintf("127.0.0.1:%s,%s",strconv.Itoa(30000+reloadServerID(before)),o.CoASecret) || values["dashboard-radius.coa-port"]!=strconv.Itoa(o.CoAPort)) {
++  return "",errors.New("Changing the CoA port or secret is not supported by NAS reload; no restart was attempted")
++ }
++ // Only replace exact options in the radius section. Reject duplicates and
++ // preserve every other byte, including PADI, pools, DNS, hooks and shapers.
++ lines:=strings.Split(before,"\n");section:="";sections:=0;seen:=map[string]int{}
++ for i,line:=range lines {
++  trim:=strings.TrimSpace(line)
++  if strings.HasPrefix(trim,"[") && strings.HasSuffix(trim,"]") {section=strings.Trim(trim,"[]");if section=="radius"{sections++};continue}
++  if section!="radius" || strings.HasPrefix(trim,"#") || strings.HasPrefix(trim,";"){continue}
++  key,_,ok:=strings.Cut(trim,"=");if !ok{continue};key=strings.TrimSpace(key)
++  for _,allowed:=range nasReloadKeys {if key==allowed {seen[key]++;lines[i]=key+"="+desired["radius."+key]}}
++ }
++ if sections!=1{return "",errors.New("Cannot safely identify exactly one RADIUS section")}
++ for _,key:=range nasReloadKeys {if seen[key]!=1{return "",fmt.Errorf("Cannot safely reload duplicate or missing RADIUS option %s",key)}}
++ return strings.Join(lines,"\n"),nil
++}
++func reloadServerID(config string) int {v:=readINIValues(config);host:=strings.TrimPrefix(v["cli.tcp"],"127.0.0.1:");port,_:=strconv.Atoi(host);return port-2000}
++
++func(a *configAgent)nasProcess(ctx context.Context,id int)(string,error){
++ out,e:=a.engine.run(ctx,"systemctl",[]string{"show",pppUnitName(id),"-p","MainPID","-p","ExecMainStartTimestampMonotonic","-p","ActiveState"},"")
++ if e!=nil{return "",errors.New("Cannot identify the running PPPoE process")};values:=map[string]string{};for _,l:=range strings.Split(out,"\n"){k,v,ok:=strings.Cut(l,"=");if ok{values[k]=v}}
++ pid,pe:=strconv.Atoi(values["MainPID"]);start,se:=strconv.ParseUint(values["ExecMainStartTimestampMonotonic"],10,64)
++ if values["ActiveState"]!="active"||pe!=nil||pid<2||se!=nil||start==0{return "",errors.New("PPPoE is not running; NAS reload will not start or restart it")}
++ return fmt.Sprintf("%d/%d",pid,start),nil
++}
++func(a *configAgent)nasCLI(ctx context.Context,id int,cmd string)error{
++ out,e:=a.engine.run(ctx,"accel-cmd",[]string{"-H","127.0.0.1","-p",strconv.Itoa(2000+id),cmd},"")
++ if e!=nil{return fmt.Errorf("PPPoE %s failed",cmd)}
++ if cmd=="reload" {if strings.TrimSpace(out)!="" && strings.TrimSpace(out)!="OK" {return errors.New("PPPoE did not acknowledge configuration reload")}} else if !strings.Contains(out,"uptime"){return errors.New("PPPoE statistics are unavailable")}
++ return nil
++}
++func(a *configAgent)reviewNASReload(caller string)(*PPPSharedReview,error){
++ if _,e:=os.Stat(filepath.Join(a.state,"nas-reload-pending.json"));!os.IsNotExist(e){return nil,errors.New("Inspect the incomplete NAS reload transaction before reviewing again")}
++ o:=a.commonPPPOptions();if f:=validatePPPOptions(o,true);len(f)>0{return nil,f}
++ if o.AcctOn{return nil,errors.New("Accounting-On/Off must stay disabled for the shared NAS")}
++ b,e:=os.ReadFile(a.engine.path("/opt/isp-dashboard/accel-modules/libradius-dashboard.so"));if e!=nil{return nil,errors.New("Cannot inspect the installed RADIUS module")};sum:=sha256.Sum256(b);if hex.EncodeToString(sum[:])!=nasReloadModuleSHA{return nil,errors.New("Installed RADIUS module has not been qualified for safe NAS reload; no restart was attempted")}
++ p:=&PPPSharedReview{Caller:caller,Revision:a.ppp.Revision,PoolRevision:a.ipPools.Revision,Expires:time.Now().Add(5*time.Minute),NAS:&nasReloadPlan{}}
++ ctx,cancel:=context.WithTimeout(context.Background(),100*time.Second);defer cancel()
++ for _,s:=range a.ppp.Servers {
++  if s.Disabled||s.Applied==0{continue}
++  effective:=a.effectivePPP(s);if e=a.validateRadiusIdentity(effective);e!=nil{return nil,e}
++  path:=fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf",s.ID);info,e:=os.Lstat(a.engine.path(path));if e!=nil||!info.Mode().IsRegular(){return nil,errors.New("Cannot inspect a regular activated PPPoE configuration")}
++  raw,e:=os.ReadFile(a.engine.path(path));if e!=nil{return nil,e}
++  if reloadServerID(string(raw))!=s.ID{return nil,errors.New("PPP CLI identity does not match this server")}
++  after,e:=nasReloadConfig(string(raw),o);if e!=nil{return nil,fmt.Errorf("%s: %w",s.Name,e)}
++  if after==string(raw){continue}
++  process,e:=a.nasProcess(ctx,s.ID);if e!=nil{return nil,fmt.Errorf("%s: %w",s.Name,e)}
++  if e=a.nasCLI(ctx,s.ID,"show stat");e!=nil{return nil,e}
++  p.NAS.Servers=append(p.NAS.Servers,nasReloadServer{s.ID,string(raw),after,process,uint32(info.Mode().Perm())})
++  p.Plans=append(p.Plans,&PPPReview{Server:effective,Config:after})
++ }
++ if len(p.NAS.Servers)==0{return nil,errors.New("NAS/RADIUS connection settings already match the running configuration. Other pending settings require separate server review; no restart was attempted")}
++ token:=make([]byte,32);if _,e=rand.Read(token);e!=nil{return nil,e};p.Token=hex.EncodeToString(token)
++ return p,nil
++}
++func(a *configAgent)applyNASReload(p *PPPSharedReview)(retErr error){
++ if p.NAS==nil{return errors.New("Missing NAS reload review")}
++ fresh,e:=a.reviewNASReload(p.Caller);if e!=nil{return e};if !reflect.DeepEqual(fresh.NAS,p.NAS){return errors.New("NAS configuration or process changed; review again")}
++ backup:=filepath.Join(a.state,"backups",fmt.Sprintf("nas-reload-%d",time.Now().UnixNano()));data,e:=json.Marshal(p);if e!=nil{return e};if e=atomicFile(filepath.Join(backup,"review.json"),data,0600);e!=nil{return e}
++ pending:=filepath.Join(a.state,"nas-reload-pending.json");if e=atomicFile(pending,[]byte(backup),0600);e!=nil{return e}
++ touched:=[]nasReloadServer{};stage:="prepare"
++ defer func(){
++  if retErr==nil{if e:=os.Remove(pending);e!=nil{retErr=errors.New("NAS reload succeeded but its transaction receipt needs inspection")};return}
++  rb,cancel:=context.WithTimeout(context.Background(),100*time.Second);defer cancel();failures:=0
++  for i:=len(touched)-1;i>=0;i-- {v:=touched[i];identity,e:=a.nasProcess(rb,v.ID);if e!=nil||identity!=v.Process{failures++;continue};path:=fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf",v.ID);now,e:=os.ReadFile(a.engine.path(path));if e!=nil||string(now)!=v.After{failures++;continue};if e=a.engine.write(path,[]byte(v.Before),os.FileMode(v.Mode));e!=nil{failures++;continue};if e=a.nasCLI(rb,v.ID,"reload");e!=nil{failures++;continue};if e=a.nasLoadedHost(rb,v.ID,v.Before);e!=nil{failures++;continue};identity,e=a.nasProcess(rb,v.ID);if e!=nil||identity!=v.Process{failures++}}
++  if failures==0{if os.Remove(pending)!=nil{failures++}}
++  retErr=fmt.Errorf("NAS reload failed at %s; reload-only rollback attempted (%d errors). No PPPoE restart was issued. Inspect private backup %s",stage,failures,backup)
++ }()
++ ctx,cancel:=context.WithTimeout(context.Background(),110*time.Second);defer cancel()
++ for _,v:=range p.NAS.Servers {
++  stage=fmt.Sprintf("server %d preflight",v.ID);identity,e:=a.nasProcess(ctx,v.ID);if e!=nil||identity!=v.Process{return errors.New("PPPoE process changed")}
++  path:=fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf",v.ID);current,e:=os.ReadFile(a.engine.path(path));if e!=nil||string(current)!=v.Before{return errors.New("Server configuration changed")}
++  stage=fmt.Sprintf("server %d configuration write",v.ID);if e=a.engine.write(path,[]byte(v.After),os.FileMode(v.Mode));e!=nil{return e};touched=append(touched,v)
++  stage=fmt.Sprintf("server %d reload",v.ID);if e=a.nasCLI(ctx,v.ID,"reload");e!=nil{return e}
++  stage=fmt.Sprintf("server %d readiness",v.ID);if e=a.nasLoadedHost(ctx,v.ID,v.After);e!=nil{return e};identity,e=a.nasProcess(ctx,v.ID);if e!=nil||identity!=v.Process{return errors.New("PPPoE process identity changed during reload")}
++ }
++ return nil
++}
++
++func(a *configAgent)nasLoadedHost(ctx context.Context,id int,config string)error{
++ host:=strings.Split(readINIValues(config)["radius.server"],",")[0]
++ for tries:=0;tries<15;tries++ {
++  out,e:=a.engine.run(ctx,"accel-cmd",[]string{"-H","127.0.0.1","-p",strconv.Itoa(2000+id),"show stat"},"")
++  if e==nil && strings.Contains(out,"uptime") && strings.Contains(out,", "+host+"):"){return nil}
++  select{case <-ctx.Done():return ctx.Err();case <-time.After(100*time.Millisecond):}
++ }
++ return errors.New("Reloaded RADIUS host was not visible in PPPoE statistics")
++}
+--- a/ppp_nas_reload_test.go
++++ b/ppp_nas_reload_test.go
+@@ -0,0 +1,72 @@
++package main
++
++import (
++ "context"
++ "errors"
++ "fmt"
++ "net"
++ "os"
++ "path/filepath"
++ "strconv"
++ "strings"
++ "testing"
++)
++
++func nasTestConfig(t *testing.T)(PPPServer,string){t.Helper();s:=radiusTestServer();s.GlobalRadius=true;s.Options.AcctOn=false;cfg,e:=pppConfig(s,"");if e!=nil{t.Fatal(e)};return s,cfg}
++func TestNASReloadEditsOnlyConnectionFields(t *testing.T){
++ s,cfg:=nasTestConfig(t);o:=optionsFor(s);o.NASID="new-identity";o.NASIP="192.0.2.10";o.RadiusHost="192.0.2.20";o.AuthPort=1912;o.AcctPort=1913;o.Timeout=5;o.Retries=4
++ o.Interim=120;o.MaxSessions=4096;o.EchoInterval=30
++ next,e:=nasReloadConfig(cfg,o);if e!=nil{t.Fatal(e)}
++ want:=readINIValues(next);if want["radius.nas-identifier"]!="new-identity"||want["radius.bind"]!="192.0.2.10"||!strings.HasPrefix(want["radius.server"],"192.0.2.20,")||want["radius.max-try"]!="4"{t.Fatal("connection fields not applied")}
++ scrub:=func(raw string)string{for _,k:=range nasReloadKeys{key:="radius."+k;value:=readINIValues(raw)[key];raw=strings.Replace(raw,k+"="+value+"\n",k+"=<connection>\n",1)};return raw}
++ if scrub(cfg)!=scrub(next){t.Fatal("non-connection configuration changed")}
++ if readINIValues(next)["radius.acct-interim-interval"]=="120"{t.Fatal("unreviewed accounting draft activated")}
++}
++func TestNASReloadRejectsUnsupportedAndAmbiguousChanges(t *testing.T){
++ s,cfg:=nasTestConfig(t)
++ cases:=[]struct{name string;config string;edit func(*PPPOptions)}{
++  {"secret",cfg,func(o *PPPOptions){o.Secret="different-private-secret"}},
++  {"coa-secret",cfg,func(o *PPPOptions){o.CoASecret="different-private-secret"}},
++  {"coa-port",cfg,func(o *PPPOptions){o.CoAPort++}},
++  {"coa-enable",cfg,func(o *PPPOptions){o.CoA=!o.CoA}},
++  {"auth",cfg,func(o *PPPOptions){o.AuthMode="local"}},
++  {"duplicate",strings.Replace(cfg,"[radius]","[radius]\nbind=192.0.2.99",1),func(*PPPOptions){}},
++  {"missing",strings.Replace(cfg,"bind="+s.Options.NASIP+"\n","",1),func(*PPPOptions){}},
++  {"unknown-module",strings.Replace(cfg,"libradius-dashboard.so","libradius-unqualified.so",1),func(*PPPOptions){}},
++ }
++ for _,tc:=range cases{t.Run(tc.name,func(t *testing.T){o:=optionsFor(s);tc.edit(&o);if _,e:=nasReloadConfig(tc.config,o);e==nil{t.Fatal("unsafe change accepted")}})}
++}
++func nasReloadFixture(t *testing.T)(*configAgent,*PPPSharedReview,*[]string){
++ t.Helper();module:=os.Getenv("ISP_NAS_RELOAD_MODULE_TEST");if module==""{t.Skip("qualified module fixture not supplied")};binary,e:=os.ReadFile(module);if e!=nil{t.Fatal(e)}
++ engine:=fakeApplyEngine(t,false);if e=engine.write("/opt/isp-dashboard/accel-modules/libradius-dashboard.so",binary,0755);e!=nil{t.Fatal(e)}
++ a:=&configAgent{state:engine.state,engine:engine};s,cfg:=nasTestConfig(t);o:=optionsFor(s)
++ addrs,_:=net.InterfaceAddrs();for _,addr:=range addrs{ip,_,_:=net.ParseCIDR(addr.String());if ip!=nil&&ip.To4()!=nil&&ip.IsGlobalUnicast(){o.NASIP=ip.String();break}}
++ o.NASID="fresh-nas-identity";a.ppp.Common=&o;a.ppp.Revision=8
++ calls:=[]string{};engine.run=func(ctx context.Context,n string,args []string,in string)(string,error){
++  calls=append(calls,n+" "+strings.Join(args," "))
++  if n=="systemctl"&&args[0]=="show"{return "ActiveState=active\nMainPID=1234\nExecMainStartTimestampMonotonic=123456\n",nil}
++  if n=="accel-cmd"{if args[len(args)-1]=="reload"{return "OK\n",nil};id,_:=strconv.Atoi(args[3]);raw,_:=os.ReadFile(engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf",id-2000)));host:=strings.Split(readINIValues(string(raw))["radius.server"],",")[0];return "uptime: 1\nradius(1, "+host+"):\n",nil}
++  return "",errors.New("unexpected mutation command")
++ }
++ for id:=1;id<=2;id++{current:=s;current.ID=id;current.Applied=1;current.Revision=3;current.DNS="1.1.1.1";a.ppp.Servers=append(a.ppp.Servers,current);_,original:=nasTestConfig(t);original=strings.ReplaceAll(original,"127.0.0.1:2001",fmt.Sprintf("127.0.0.1:%d",2000+id));original=strings.ReplaceAll(original,"127.0.0.1:30001",fmt.Sprintf("127.0.0.1:%d",30000+id));if id==1{cfg=original};if e=engine.write(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf",id),[]byte(original),0600);e!=nil{t.Fatal(e)}}
++ _=cfg;p,e:=a.reviewNASReload("fixture");if e!=nil{t.Fatal(e)};return a,p,&calls
++}
++func TestNASReloadSuccessNeverRestartsAndPreservesDrafts(t *testing.T){
++ a,p,calls:=nasReloadFixture(t);if e:=a.applyNASReload(p);e!=nil{t.Fatal(e)}
++ for _,cmd:=range *calls{if strings.Contains(cmd," restart ")||strings.Contains(cmd," stop ")||strings.Contains(cmd," start "){t.Fatal(cmd)}}
++ for _,s:=range a.ppp.Servers{if s.Applied!=1||s.Revision!=3||s.DNS!="1.1.1.1"{t.Fatal("unrelated drafts marked applied")}}
++ if _,e:=os.Stat(filepath.Join(a.state,"nas-reload-pending.json"));!os.IsNotExist(e){t.Fatal("pending transaction not cleared")}
++}
++func TestNASReloadFailureRollsBackWithoutRestart(t *testing.T){
++ a,p,calls:=nasReloadFixture(t);original:=a.engine.run;failed:=false
++ a.engine.run=func(ctx context.Context,n string,args []string,in string)(string,error){if n=="accel-cmd"&&args[3]=="2002"&&args[len(args)-1]=="reload"&&!failed{failed=true;return "",errors.New("fixture reload failure")};return original(ctx,n,args,in)}
++ if e:=a.applyNASReload(p);e==nil||!strings.Contains(e.Error(),"0 errors"){t.Fatal(e)}
++ for _,v:=range p.NAS.Servers{b,_:=os.ReadFile(a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf",v.ID)));if string(b)!=v.Before{t.Fatal("rollback incomplete")}}
++ for _,cmd:=range *calls{if strings.Contains(cmd," restart ")||strings.Contains(cmd," stop ")||strings.Contains(cmd," start "){t.Fatal(cmd)}}
++}
++func TestNASReloadStaleConfigAndProcessAreRejected(t *testing.T){
++ for _,change:=range []string{"config","process"}{t.Run(change,func(t *testing.T){a,p,calls:=nasReloadFixture(t);before:=len(*calls)
++  if change=="config"{v:=p.NAS.Servers[0];a.engine.write(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf",v.ID),[]byte(v.Before+"\n# new ownership\n"),0600)}else{original:=a.engine.run;a.engine.run=func(ctx context.Context,n string,args []string,in string)(string,error){out,e:=original(ctx,n,args,in);return strings.ReplaceAll(out,"MainPID=1234","MainPID=4321"),e}}
++  if e:=a.applyNASReload(p);e==nil{t.Fatal("stale review accepted")};for _,cmd:=range (*calls)[before:]{if strings.HasSuffix(cmd," reload"){t.Fatal("reload issued before guard")}}
++ })}
++}
+--- a/ppp_nas_review_guard_test.go
++++ b/ppp_nas_review_guard_test.go
+@@ -0,0 +1,10 @@
++package main
++import("context";"net/http/httptest";"strings";"testing";"time")
++func TestNASReloadAPIRejectsImplicitSharedRestart(t *testing.T){
++ e:=fakeApplyEngine(t,false);a:=&configAgent{state:e.state,engine:e};calls:=0;e.run=func(context.Context,string,[]string,string)(string,error){calls++;return "",nil}
++ w:=httptest.NewRecorder();a.previewSharedPPP(w,httptest.NewRequest("POST","/api/pppoe/preview-all",strings.NewReader(`{}`)))
++ if w.Code!=422||calls!=0||!strings.Contains(w.Body.String(),"explicit NAS reload"){t.Fatal(w.Code,calls,w.Body.String())}
++ a.sharedPending=&PPPSharedReview{Token:"test",Caller:"operator",Revision:0,PoolRevision:0,Expires:time.Now().Add(time.Minute)}
++ r:=httptest.NewRequest("POST","/api/pppoe/apply-all",strings.NewReader(`{"token":"test","confirm":true}`));r.Header.Set("X-Config-Caller","operator");w=httptest.NewRecorder();a.applySharedPPPRequest(w,r)
++ if w.Code!=409||calls!=0{t.Fatal("Legacy shared activation was not rejected",w.Code,calls)}
++}
+--- a/ppp_shared_apply.go
++++ b/ppp_shared_apply.go
+@@ -1,10 +1,18 @@
+ package main
+ 
+ import("context";"crypto/rand";"encoding/hex";"encoding/json";"errors";"fmt";"net/http";"os";"path/filepath";"strings";"time")
+-type PPPSharedReview struct{Token string;Expires time.Time;Caller string;Revision,PoolRevision int64;Plans []*PPPReview}
++type PPPSharedReview struct{NAS *nasReloadPlan;Token string;Expires time.Time;Caller string;Revision,PoolRevision int64;Plans []*PPPReview}
+ func(a *configAgent)reviewSharedPPP(caller string)(*PPPSharedReview,error){p:=&PPPSharedReview{Caller:caller,Revision:a.ppp.Revision,PoolRevision:a.ipPools.Revision,Expires:time.Now().Add(5*time.Minute)};a.sharedReviewing=true;defer func(){a.sharedReviewing=false}();for _,s:=range a.ppp.Servers{if s.Applied==0||s.Disabled{continue};plan,e:=a.reviewPPP(s.ID,caller);if e!=nil{return nil,fmt.Errorf("%s: %w",s.Name,e)};p.Plans=append(p.Plans,plan)};if len(p.Plans)==0{return nil,errors.New("No enabled, previously activated servers. Use Review on a server row to activate it first.")};token:=make([]byte,32);if _,e:=rand.Read(token);e!=nil{return nil,e};p.Token=hex.EncodeToString(token);return p,nil}
+-func(a *configAgent)previewSharedPPP(w http.ResponseWriter,r *http.Request){p,e:=a.reviewSharedPPP(r.Header.Get("X-Config-Caller"));if e!=nil{body:=map[string]any{"error":e.Error()};var f FieldErrors;if errors.As(e,&f){body["fields"]=f};responseJSON(w,422,body);return};a.sharedPending=p;configs:=[]string{};changes:=[]string{"Apply the shared settings and pools to all enabled, previously activated servers. New and disabled servers stay inactive.","All affected sessions disconnect. The processes are stopped together before shared allocation starts. Backups and rollback cover detected activation failures."};for _,v:=range p.Plans{public:=publicPPPReview(v);configs=append(configs,"# "+v.Server.Name+"\n"+public["config"].(string));changes=append(changes,fmt.Sprintf("Restart %s on %s using %s authentication",v.Server.Name,v.Server.Interface,optionsFor(v.Server).AuthMode))};responseJSON(w,200,map[string]any{"token":p.Token,"expires":p.Expires,"changes":changes,"config":strings.Join(configs,"\n\n")})}
+-func(a *configAgent)applySharedPPPRequest(w http.ResponseWriter,r *http.Request){var in struct{Token string `json:"token"`;Confirm bool `json:"confirm"`};if decodeConfig(w,r,&in)!=nil{responseJSON(w,400,map[string]string{"error":"Invalid activation"});return};p:=a.sharedPending;if p==nil||!in.Confirm||in.Token!=p.Token||time.Now().After(p.Expires)||p.Caller!=r.Header.Get("X-Config-Caller")||p.Revision!=a.ppp.Revision||p.PoolRevision!=a.ipPools.Revision{responseJSON(w,409,map[string]string{"error":"Review and confirm the current shared settings first"});return};a.sharedPending=nil;fresh,e:=a.reviewSharedPPP(p.Caller);if e!=nil{responseJSON(w,409,map[string]string{"error":e.Error()});return};if len(fresh.Plans)!=len(p.Plans){responseJSON(w,409,map[string]string{"error":"Server list changed; review again"});return};for i,v:=range fresh.Plans{if v.Server.ID!=p.Plans[i].Server.ID||!v.Snapshot.equalIdentity(p.Plans[i].Snapshot)||v.Snapshot.MTU!=p.Plans[i].Snapshot.MTU{responseJSON(w,409,map[string]string{"error":"Interface changed; review again"});return}};if e=a.applySharedPPP(p);e!=nil{responseJSON(w,500,map[string]string{"error":e.Error()});return};responseJSON(w,200,a.pppView())}
++func(a *configAgent)previewSharedPPP(w http.ResponseWriter,r *http.Request){var in struct{Scope string `json:"scope"`};if decodeConfig(w,r,&in)!=nil||in.Scope!="nas"{responseJSON(w,422,map[string]string{"error":"Shared activation requires an explicit NAS reload review. Review other server changes separately."});return};p,e:=a.reviewNASReload(r.Header.Get("X-Config-Caller"));if e!=nil{body:=map[string]any{"error":e.Error()};var f FieldErrors;if errors.As(e,&f){body["fields"]=f};responseJSON(w,422,body);return};a.sharedPending=p;configs:=[]string{};changes:=[]string{"Reload NAS/RADIUS connection fields only. PPPoE processes are not stopped or restarted; connected sessions stay established.","Apply NAS identifier, NAS/source IP, RADIUS host/ports and request timeout/retries. Pools, DNS, service names, threads, PADI, session policies and all other pending edits stay unchanged.","Existing sessions keep their original NAS identity in interim accounting; new sessions use the new identity. Keep the old NAS address and registration available until those sessions end naturally.","Verify the new RADIUS registration and reachability before applying. A reload acknowledgement does not prove authentication, accounting or quota support on the destination RADIUS server.","Unsupported shared-secret, CoA enable/port/secret or module changes are rejected without a restart. Rollback restores files and reloads only."};for _,v:=range p.Plans{public:=publicPPPReview(v);configs=append(configs,"# "+v.Server.Name+"\n"+public["config"].(string));changes=append(changes,fmt.Sprintf("Reload NAS connection for %s on %s using %s authentication",v.Server.Name,v.Server.Interface,optionsFor(v.Server).AuthMode))};responseJSON(w,200,map[string]any{"mode":"nas-reload","token":p.Token,"expires":p.Expires,"changes":changes,"config":strings.Join(configs,"\n\n")})}
++func(a *configAgent)applySharedPPPRequest(w http.ResponseWriter,r *http.Request){
++ var in struct{Token string `json:"token"`;Confirm bool `json:"confirm"`}
++ if decodeConfig(w,r,&in)!=nil{responseJSON(w,400,map[string]string{"error":"Invalid activation"});return}
++ p:=a.sharedPending
++ if p==nil||p.NAS==nil||!in.Confirm||in.Token!=p.Token||time.Now().After(p.Expires)||p.Caller!=r.Header.Get("X-Config-Caller")||p.Revision!=a.ppp.Revision||p.PoolRevision!=a.ipPools.Revision{responseJSON(w,409,map[string]string{"error":"Review and confirm the current NAS/RADIUS reload first; no PPPoE restart is allowed here"});return}
++ a.sharedPending=nil
++ if e:=a.applyNASReload(p);e!=nil{responseJSON(w,409,map[string]string{"error":e.Error()});return}
++ responseJSON(w,200,a.pppView())
++}
+ func(a *configAgent)applySharedPPP(p *PPPSharedReview)(retErr error){
+  paths:=[]string{"/etc/sysctl.d/71-isp-pppoe-servers.conf","/etc/isp-dashboard/pppoe-ports.json"};for _,v:=range p.Plans{dir:=fmt.Sprintf("/etc/accel-ppp/servers/%d",v.Server.ID);paths=append(paths,dir+"/accel-ppp.conf",dir+"/chap-secrets","/etc/systemd/system/"+pppUnitName(v.Server.ID))};before:=map[string]fileSnapshot{};for _,path:=range paths{b,e:=os.ReadFile(a.engine.path(path));if e!=nil&&!os.IsNotExist(e){return e};mode:=uint32(0600);if st,e:=os.Stat(a.engine.path(path));e==nil{mode=uint32(st.Mode().Perm())};before[path]=fileSnapshot{Exists:e==nil,Mode:mode,Data:b}}
+  old:=a.ppp;backup:=filepath.Join(a.state,"backups",fmt.Sprintf("shared-pppoe-%d",time.Now().UnixNano()));b,_:=json.Marshal(before);if e:=atomicFile(filepath.Join(backup,"files.json"),b,0600);e!=nil{return e};b,_=json.Marshal(old);if e:=atomicFile(filepath.Join(backup,"pppoe.json"),b,0600);e!=nil{return e}
+--- a/pppoe.ts
++++ b/pppoe.ts
+@@ -2,7 +2,7 @@
+ type PPPServer={thread_count?:number;burst_defaults?:{padi_limit:number;max_starting:number};pool_override?:PPPPoolPair;sid_uppercase?:boolean;pending?:boolean;options?:PPPOptions;disabled?:boolean;id:number;name:string;interface:string;local_pool:string;remote_pool:string;service_mode:string;service_name:string;dns:string;revision:number;applied_revision:number};
+ type PPPUser={server:number;username:string;enabled:boolean;has_password?:boolean};
+ type PPPView={common?:PPPOptions;shared_pools?:{local_id:number;remote_id:number};shared_saved?:boolean;revision:number;servers:PPPServer[];users:PPPUser[];csrf?:string};
+-type PPPPlan={all?:boolean;token:string;changes:string[];config:string};
++type PPPPlan={mode?:string;all?:boolean;token:string;changes:string[];config:string};
+ let pppUserPage=1,pppSelectedServer=0,pppEditorRequest=0;
+ let pppView:PPPView={revision:0,servers:[],users:[]},pppBusy=false,pppReady=false,pppPlan:PPPPlan|null=null;
+ const pppServerForm=byId('pppoe-server-form') as HTMLFormElement,pppUserForm=byId('pppoe-user-form') as HTMLFormElement,pppDialog=byId('pppoe-dialog') as HTMLDialogElement;
+@@ -38,11 +38,17 @@
+ function pppReviewRequest(value:unknown){
+  const id=typeof value==='number'?value:typeof value==='string'&&/^(?:0|[1-9][0-9]?)$/.test(value)?Number(value):Number.NaN;
+  if(!pppReady||!Number.isInteger(id)||id<0||id>pppServerCapacity||(id>0&&!pppView.servers.some(server=>server.id===id)))throw Error('Choose a saved PPPoE server. Reload the PPPoE tab and try Review again.');
+- return {id,path:id?'/api/pppoe/preview':'/api/pppoe/preview-all',body:id?{id}:{}};
++ return {id,path:id?'/api/pppoe/preview':'/api/pppoe/preview-all',body:id?{id}:{scope:'nas'}};
+ }
+-async function reviewPPPServer(value:unknown){if(pppBusy)return;pppPlan=null;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;try{const {id,path,body}=pppReviewRequest(value);pppSelectedServer=id;pppSetBusy(true);pppPlan=await configRequest<PPPPlan>(path,body);pppPlan.all=!id;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review shared activation');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this restarts all enabled servers and disconnects their sessions.');put('pppoe-confirm',id?'Activate server':'Activate shared settings');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack') as HTMLInputElement).checked=false;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;pppDialog.showModal()}catch(e){if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
++async function reviewPPPServer(value:unknown,canOpen:()=>boolean=()=>true){
++ if(pppBusy)return;pppPlan=null;let shared=false;const originalTab=selectedDashboardTab;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;
++ try{const {id,path,body}=pppReviewRequest(value);shared=!id;pppSelectedServer=id;pppSetBusy(true);if(shared)setPPPOptionBusy(true);const progress=shared?'Reviewing shared settings across '+pppView.servers.filter(s=>!s.disabled&&s.applied_revision>0).length+' server profiles… No settings are being applied.':'Reviewing server settings… No settings are being applied.';put('pppoe-status',progress);if(shared)put('pppoe-options-state',progress);
++ pppPlan=await configRequest<PPPPlan>(path,body);if(!canOpen()||selectedDashboardTab!==originalTab||!dashboardCanCollect()){pppPlan=null;return}if(shared&&pppPlan.mode!=='nas-reload')throw Error('The configuration service did not return a verified no-restart NAS/RADIUS review. No activation is allowed; update or reload the dashboard.');pppPlan.all=shared;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review NAS / RADIUS reload');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this reloads only NAS/RADIUS connection fields, keeps sessions connected, and leaves other drafts pending.');put('pppoe-confirm',id?'Activate server':'Apply without restart');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack') as HTMLInputElement).checked=false;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;put('pppoe-status','Review ready. No settings have been activated.');if(shared)put('pppoe-options-state','Review ready. No settings have been activated.');pppDialog.showModal()
++ }catch(error){pppPlan=null;if(dashboardIsPause(error))return;const timedOut=error instanceof Error&&(error.name==='TimeoutError'||/timed out/i.test(error.message));const e=timedOut?new Error('Review timed out before completion. No settings were activated. Reload PPPoE settings and review again.'):error;if(shared){const message=(e as Error).message||String(e);put('pppoe-options-state',message);put('pppoe-status',message);handlePPPOptionError(e as ConfigError,0);return}if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)
++ }finally{pppSetBusy(false);if(shared)setPPPOptionBusy(false)}
++}
+ byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm') as HTMLButtonElement).disabled=!(byId('pppoe-ack') as HTMLInputElement).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
+-byId('pppoe-confirm').addEventListener('click',async()=>{if(pppBusy||!pppPlan)return;pppSetBusy(true);(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;(byId('pppoe-cancel') as HTMLButtonElement).disabled=true;try{pppView=await configRequest<PPPView>(pppPlan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:pppPlan.token,confirm:true});pppDialog.close();pppPlan=null;renderPPPView();put('pppoe-status','Saved settings activated. Test subscriber login, accounting and upstream connectivity.')}catch(e){pppPlan=null;put('pppoe-apply-status',(e as Error).message)}finally{pppSetBusy(false);(byId('pppoe-cancel') as HTMLButtonElement).disabled=false}});
++byId('pppoe-confirm').addEventListener('click',async()=>{if(pppBusy||!pppPlan)return;pppSetBusy(true);(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;(byId('pppoe-cancel') as HTMLButtonElement).disabled=true;try{pppView=await configRequest<PPPView>(pppPlan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:pppPlan.token,confirm:true});const reloaded=pppPlan.mode==='nas-reload';pppDialog.close();pppPlan=null;renderPPPView();put('pppoe-status',reloaded?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');if(reloaded)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.')}catch(e){pppPlan=null;put('pppoe-apply-status',(e as Error).message)}finally{pppSetBusy(false);(byId('pppoe-cancel') as HTMLButtonElement).disabled=false}});
+ async function checkPPPServer(id:number){if(pppBusy)return;pppSelectedServer=id;pppSetBusy(true);try{const d=await configRequest<{active:boolean;stats:string}>('/api/pppoe/status',{id});byId('pppoe-live-status').hidden=false;put('pppoe-live-status',(pppView.servers.find(s=>s.id===id)?.name||'Server')+'\n'+d.stats)}catch(e){pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
+ 
+ 
+--- a/ppp_options.ts
++++ b/ppp_options.ts
+@@ -19,7 +19,7 @@
+ ];
+ let pppOptionDirty=false,pppOptionBusy=false,pppOptionLoaded=0;
+ const pppOptionToolbar=document.createElement('div');pppOptionToolbar.id='pppoe-settings-toolbar';pppOptionToolbar.hidden=true;pppOptionToolbar.className='panel';
+-pppOptionToolbar.innerHTML='<strong>Shared by all PPPoE servers</strong><p id="pppoe-options-state" role="status"></p><div class="setup-actions"><button type="button" id="pppoe-options-save">Save settings</button><button type="button" id="pppoe-options-review">Review activation</button><button type="button" id="pppoe-options-recommended">Use recommended values</button><button type="button" id="pppoe-options-reload">Discard edits / reload</button></div>';
++pppOptionToolbar.innerHTML='<strong>Shared by all PPPoE servers</strong><p id="pppoe-options-state" role="status"></p><div class="setup-actions"><button type="button" id="pppoe-options-save">Save settings</button><button type="button" id="pppoe-options-review">Review without restart</button><button type="button" id="pppoe-options-recommended">Use recommended values</button><button type="button" id="pppoe-options-reload">Discard edits / reload</button></div>';
+ byId('pppoe-status').after(pppOptionToolbar);
+ 
+ const pppTabBar=byId('pppoe-servers-tab').parentElement!;
+@@ -27,14 +27,14 @@
+ const diagnosticButton=text('button','Run checks') as HTMLButtonElement;diagnosticButton.type='button';diagnosticButton.id='pppoe-run-diagnostics';byId('pppoe-diagnostics-view').append(diagnosticButton);const diagnosticRows=document.createElement('div');diagnosticRows.id='pppoe-diagnostic-results';diagnosticRows.setAttribute('role','status');byId('pppoe-diagnostics-view').append(diagnosticRows,text('p','Subscriber test checklist: valid login → wrong password → duplicate login on this and another NAS → unplug router → reconnect → RADIUS disconnect → confirm Start/Interim/Stop. Run disruptive tests with a dedicated test account.'));
+ function pppOptionField(key:string){return byId('pppoe-option-'+key) as HTMLInputElement|HTMLSelectElement}
+ function defaultPPPClientOptions(id:number):PPPOptions{return {auth_mode:'local',radius_host:'192.168.254.10',nas_ip:'192.168.20.2',nas_id:'fibernetlb-accel20-'+id,auth_port:1812,acct_port:1813,timeout:3,retries:3,single_session:'deny',ignore_case:false,max_sessions:8192,echo_interval:20,echo_timeout:120,interim:60,jitter:5,acct_timeout:0,acct_on:false,coa:false,coa_port:1700,verbose:false}}
+-function fillPPPOptions(){pppOptionLoaded=pppView.revision;pppOptionDirty=false;const o=pppView.common||defaultPPPClientOptions(0);for(const g of pppOptionGroups)for(const f of g.fields){const el=pppOptionField(f.key);el.disabled=!pppReady||f.key==='acct_on';el.removeAttribute('aria-invalid');if(el instanceof HTMLInputElement&&el.type==='checkbox')el.checked=f.key==='acct_on'?false:!!o[f.key];else el.value=f.type==='password'?'':String(o[f.key]??'');if(f.type==='password')el.setAttribute('placeholder',(f.key==='secret'?o.has_secret:o.has_coa_secret)?'Stored — leave blank to keep':'No secret stored')};put('pppoe-options-state','Shared by all '+pppView.servers.length+' server profiles. Save stores a draft; Review activation confirms changes for enabled servers.');diagnosticRows.replaceChildren()}
++function fillPPPOptions(){pppOptionLoaded=pppView.revision;pppOptionDirty=false;const o=pppView.common||defaultPPPClientOptions(0);for(const g of pppOptionGroups)for(const f of g.fields){const el=pppOptionField(f.key);el.disabled=!pppReady||f.key==='acct_on';el.removeAttribute('aria-invalid');if(el instanceof HTMLInputElement&&el.type==='checkbox')el.checked=f.key==='acct_on'?false:!!o[f.key];else el.value=f.type==='password'?'':String(o[f.key]??'');if(f.type==='password')el.setAttribute('placeholder',(f.key==='secret'?o.has_secret:o.has_coa_secret)?'Stored — leave blank to keep':'No secret stored')};put('pppoe-options-state','Shared by all '+pppView.servers.length+' server profiles. Save stores a draft. Review without restart applies NAS/RADIUS connection fields; review other changes per server.');diagnosticRows.replaceChildren()}
+ function renderPPPOptionPicker(){if(!pppOptionDirty&&pppReady)fillPPPOptions();renderSharedPools()}
+ function showPPPSettings(_id=0,key='connection'){showTab('pppoe');showPPPView(key)}
+ function readPPPOptions():PPPOptions{const o={} as PPPOptions;for(const g of pppOptionGroups)for(const f of g.fields){const el=pppOptionField(f.key);(o as any)[f.key]=f.type==='checkbox'?(el as HTMLInputElement).checked:f.type==='number'?Number(el.value):el.value.trim()};return o}
+-byId('pppoe-options-save').addEventListener('click',async()=>{if(pppOptionBusy||pppBusy)return;if(!pppReady)return;setPPPOptionBusy(true);try{pppView=await configRequest<PPPView>('/api/pppoe/save-options',{revision:pppView.revision,options:readPPPOptions()});renderPPPView();fillPPPOptions();put('pppoe-options-state','Shared settings saved for all current and future servers. Review activation when ready.')}catch(err){const e=err as ConfigError;put('pppoe-options-state',e.message);const first=Object.entries(e.fields||{})[0];if(first){const [key,message]=first,g=pppOptionGroups.find(g=>g.fields.some(f=>f.key===key));if(g){showPPPView(g.key);const el=pppOptionField(key);el.setAttribute('aria-invalid','true');el.focus()}put('pppoe-options-state',message)}}finally{setPPPOptionBusy(false)}});
++byId('pppoe-options-save').addEventListener('click',async()=>{if(pppOptionBusy||pppBusy)return;if(!pppReady)return;setPPPOptionBusy(true);try{pppView=await configRequest<PPPView>('/api/pppoe/save-options',{revision:pppView.revision,options:readPPPOptions()});renderPPPView();fillPPPOptions();put('pppoe-options-state','Shared RADIUS draft saved. Review without restart applies only NAS/RADIUS connection fields; other edits need separate server review.')}catch(err){const e=err as ConfigError;put('pppoe-options-state',e.message);const first=Object.entries(e.fields||{})[0];if(first){const [key,message]=first,g=pppOptionGroups.find(g=>g.fields.some(f=>f.key===key));if(g){showPPPView(g.key);const el=pppOptionField(key);el.setAttribute('aria-invalid','true');el.focus()}put('pppoe-options-state',message)}}finally{setPPPOptionBusy(false)}});
+ byId('pppoe-options-recommended').addEventListener('click',()=>{if(!pppReady)return;const values={auth_mode:'radius',radius_host:'192.168.254.10',nas_ip:'192.168.20.2',timeout:3,retries:3,single_session:'deny',echo_interval:10,echo_timeout:40,interim:60,jitter:5,acct_timeout:0,acct_on:false,coa:true,coa_port:1700,verbose:false};for(const [key,v] of Object.entries(values)){const el=pppOptionField(key);if(typeof v==='boolean')(el as HTMLInputElement).checked=v;else el.value=String(v)}pppOptionDirty=true;put('pppoe-options-state','Recommended values filled. Enter the NAS and CoA secrets once for all servers. Save before activation.')});
+ byId('pppoe-options-reload').addEventListener('click',async()=>{if(pppOptionBusy||pppBusy)return;await loadPPP();if(dashboardCanCollect())fillPPPOptions()});
+-byId('pppoe-options-review').addEventListener('click',()=>{if(pppOptionDirty){put('pppoe-options-state','Save settings before reviewing activation.');return}void reviewPPPServer(0)});
++byId('pppoe-options-review').addEventListener('click',()=>{if(pppOptionDirty){put('pppoe-options-state','Save settings before reviewing the NAS/RADIUS reload.');return}void reviewPPPServer(0)});
+ diagnosticButton.addEventListener('click',async()=>{if(pppOptionBusy)return;pppOptionBusy=true;diagnosticButton.disabled=true;try{const result=await configRequest<{checks:{name:string;state:string;detail:string}[]}>('/api/pppoe/diagnostics',{});diagnosticRows.replaceChildren();for(const check of result.checks){const card=document.createElement('section');card.append(text('h3',check.name+' · '+check.state),text('pre',check.detail));diagnosticRows.append(card)}}catch(e){if(dashboardIsPause(e))return;diagnosticRows.replaceChildren(text('p',(e as Error).message))}finally{pppOptionBusy=false;diagnosticButton.disabled=false}});
+ 
+ function handlePPPOptionError(e:ConfigError,id:number){const match=Object.entries(e.fields||{}).find(([key])=>pppOptionGroups.some(g=>g.fields.some(f=>f.key===key)));if(!match)return false;const [key,message]=match;showPPPSettings(id,pppOptionGroups.find(g=>g.fields.some(f=>f.key===key))!.key);put('pppoe-options-state',message);pppOptionField(key).focus();return true}
+--- a/settings.ts
++++ b/settings.ts
+@@ -56,7 +56,7 @@
+ class ConfigError extends Error{fields?:Record<string,string>;constructor(message:string,fields?:Record<string,string>){super(message);this.fields=fields}}
+ function showConfigError(error:unknown){if(dashboardIsPause(error))return;const e=error as ConfigError;put('setup-status',e.message||String(error));const fields=e.fields;if(fields){byId('setup-errors').replaceChildren(...Object.values(fields).map(message=>text('li',message)));let first:HTMLElement|null=null;for(const [key] of Object.entries(fields)){const f=setupForm.elements.namedItem(key);if(f instanceof HTMLElement){f.setAttribute('aria-invalid','true');if(!first)first=f}}if(first){revealField(first);first.focus()}}}
+ async function configRequest<T>(path:string,body?:unknown,signal?:AbortSignal):Promise<T>{
+- const timeout=path==='/api/shaper/groups/resolve'?30000:path.startsWith('/api/radius-services/')?125000:path.endsWith('/apply')?145000:(path==='/api/qos/preview'||path==='/api/qos/clients/preview')?65000:path.includes('/address-lists/')||path.endsWith('/keep')?45000:15000;
++ const timeout=path==='/api/pppoe/preview-all'?125000:path==='/api/pppoe/preview'?45000:path==='/api/pppoe/apply-all'?145000:path==='/api/shaper/groups/resolve'?30000:path.startsWith('/api/radius-services/')?125000:path.endsWith('/apply')?145000:(path==='/api/qos/preview'||path==='/api/qos/clients/preview')?65000:path.includes('/address-lists/')||path.endsWith('/keep')?45000:15000;
+  const {response,data}=await dashboardRequest<T&{error?:string;fields?:Record<string,string>}>(path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',signal},timeout,dashboardIsCollection(path,body));
+  if(!response.ok)throw new ConfigError(data.error||`Request failed (${response.status})`,data.fields);
+  return data as T;
+--- a/web/app.js
++++ b/web/app.js
+@@ -512,7 +512,7 @@
+ class ConfigError extends Error{fields                       ;constructor(message       ,fields                       ){super(message);this.fields=fields}}
+ function showConfigError(error        ){if(dashboardIsPause(error))return;const e=error               ;put('setup-status',e.message||String(error));const fields=e.fields;if(fields){byId('setup-errors').replaceChildren(...Object.values(fields).map(message=>text('li',message)));let first                 =null;for(const [key] of Object.entries(fields)){const f=setupForm.elements.namedItem(key);if(f instanceof HTMLElement){f.setAttribute('aria-invalid','true');if(!first)first=f}}if(first){revealField(first);first.focus()}}}
+ async function configRequest   (path       ,body         ,signal             )           {
+- const timeout=path==='/api/shaper/groups/resolve'?30000:path.startsWith('/api/radius-services/')?125000:path.endsWith('/apply')?145000:(path==='/api/qos/preview'||path==='/api/qos/clients/preview')?65000:path.includes('/address-lists/')||path.endsWith('/keep')?45000:15000;
++ const timeout=path==='/api/pppoe/preview-all'?125000:path==='/api/pppoe/preview'?45000:path==='/api/pppoe/apply-all'?145000:path==='/api/shaper/groups/resolve'?30000:path.startsWith('/api/radius-services/')?125000:path.endsWith('/apply')?145000:(path==='/api/qos/preview'||path==='/api/qos/clients/preview')?65000:path.includes('/address-lists/')||path.endsWith('/keep')?45000:15000;
+  const {response,data}=await dashboardRequest                                                 (path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',signal},timeout,dashboardIsCollection(path,body));
+  if(!response.ok)throw new ConfigError(data.error||`Request failed (${response.status})`,data.fields);
+  return data     ;
+@@ -728,11 +728,17 @@
+ function pppReviewRequest(value        ){
+  const id=typeof value==='number'?value:typeof value==='string'&&/^(?:0|[1-9][0-9]?)$/.test(value)?Number(value):Number.NaN;
+  if(!pppReady||!Number.isInteger(id)||id<0||id>pppServerCapacity||(id>0&&!pppView.servers.some(server=>server.id===id)))throw Error('Choose a saved PPPoE server. Reload the PPPoE tab and try Review again.');
+- return {id,path:id?'/api/pppoe/preview':'/api/pppoe/preview-all',body:id?{id}:{}};
+-}
+-async function reviewPPPServer(value        ){if(pppBusy)return;pppPlan=null;(byId('pppoe-confirm')                     ).disabled=true;try{const {id,path,body}=pppReviewRequest(value);pppSelectedServer=id;pppSetBusy(true);pppPlan=await configRequest         (path,body);pppPlan.all=!id;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review shared activation');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this restarts all enabled servers and disconnects their sessions.');put('pppoe-confirm',id?'Activate server':'Activate shared settings');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack')                    ).checked=false;(byId('pppoe-confirm')                     ).disabled=true;pppDialog.showModal()}catch(e){if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
++ return {id,path:id?'/api/pppoe/preview':'/api/pppoe/preview-all',body:id?{id}:{scope:'nas'}};
++}
++async function reviewPPPServer(value        ,canOpen            =()=>true){
++ if(pppBusy)return;pppPlan=null;let shared=false;const originalTab=selectedDashboardTab;(byId('pppoe-confirm')                     ).disabled=true;
++ try{const {id,path,body}=pppReviewRequest(value);shared=!id;pppSelectedServer=id;pppSetBusy(true);if(shared)setPPPOptionBusy(true);const progress=shared?'Reviewing shared settings across '+pppView.servers.filter(s=>!s.disabled&&s.applied_revision>0).length+' server profiles… No settings are being applied.':'Reviewing server settings… No settings are being applied.';put('pppoe-status',progress);if(shared)put('pppoe-options-state',progress);
++ pppPlan=await configRequest         (path,body);if(!canOpen()||selectedDashboardTab!==originalTab||!dashboardCanCollect()){pppPlan=null;return}if(shared&&pppPlan.mode!=='nas-reload')throw Error('The configuration service did not return a verified no-restart NAS/RADIUS review. No activation is allowed; update or reload the dashboard.');pppPlan.all=shared;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review NAS / RADIUS reload');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this reloads only NAS/RADIUS connection fields, keeps sessions connected, and leaves other drafts pending.');put('pppoe-confirm',id?'Activate server':'Apply without restart');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack')                    ).checked=false;(byId('pppoe-confirm')                     ).disabled=true;put('pppoe-status','Review ready. No settings have been activated.');if(shared)put('pppoe-options-state','Review ready. No settings have been activated.');pppDialog.showModal()
++ }catch(error){pppPlan=null;if(dashboardIsPause(error))return;const timedOut=error instanceof Error&&(error.name==='TimeoutError'||/timed out/i.test(error.message));const e=timedOut?new Error('Review timed out before completion. No settings were activated. Reload PPPoE settings and review again.'):error;if(shared){const message=(e         ).message||String(e);put('pppoe-options-state',message);put('pppoe-status',message);handlePPPOptionError(e               ,0);return}if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)
++ }finally{pppSetBusy(false);if(shared)setPPPOptionBusy(false)}
++}
+ byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm')                     ).disabled=!(byId('pppoe-ack')                    ).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
+-byId('pppoe-confirm').addEventListener('click',async()=>{if(pppBusy||!pppPlan)return;pppSetBusy(true);(byId('pppoe-confirm')                     ).disabled=true;(byId('pppoe-cancel')                     ).disabled=true;try{pppView=await configRequest         (pppPlan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:pppPlan.token,confirm:true});pppDialog.close();pppPlan=null;renderPPPView();put('pppoe-status','Saved settings activated. Test subscriber login, accounting and upstream connectivity.')}catch(e){pppPlan=null;put('pppoe-apply-status',(e         ).message)}finally{pppSetBusy(false);(byId('pppoe-cancel')                     ).disabled=false}});
++byId('pppoe-confirm').addEventListener('click',async()=>{if(pppBusy||!pppPlan)return;pppSetBusy(true);(byId('pppoe-confirm')                     ).disabled=true;(byId('pppoe-cancel')                     ).disabled=true;try{pppView=await configRequest         (pppPlan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:pppPlan.token,confirm:true});const reloaded=pppPlan.mode==='nas-reload';pppDialog.close();pppPlan=null;renderPPPView();put('pppoe-status',reloaded?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');if(reloaded)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.')}catch(e){pppPlan=null;put('pppoe-apply-status',(e         ).message)}finally{pppSetBusy(false);(byId('pppoe-cancel')                     ).disabled=false}});
+ async function checkPPPServer(id       ){if(pppBusy)return;pppSelectedServer=id;pppSetBusy(true);try{const d=await configRequest                               ('/api/pppoe/status',{id});byId('pppoe-live-status').hidden=false;put('pppoe-live-status',(pppView.servers.find(s=>s.id===id)?.name||'Server')+'\n'+d.stats)}catch(e){pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
+ 
+ 
+@@ -968,7 +974,7 @@
+ ];
+ let pppOptionDirty=false,pppOptionBusy=false,pppOptionLoaded=0;
+ const pppOptionToolbar=document.createElement('div');pppOptionToolbar.id='pppoe-settings-toolbar';pppOptionToolbar.hidden=true;pppOptionToolbar.className='panel';
+-pppOptionToolbar.innerHTML='<strong>Shared by all PPPoE servers</strong><p id="pppoe-options-state" role="status"></p><div class="setup-actions"><button type="button" id="pppoe-options-save">Save settings</button><button type="button" id="pppoe-options-review">Review activation</button><button type="button" id="pppoe-options-recommended">Use recommended values</button><button type="button" id="pppoe-options-reload">Discard edits / reload</button></div>';
++pppOptionToolbar.innerHTML='<strong>Shared by all PPPoE servers</strong><p id="pppoe-options-state" role="status"></p><div class="setup-actions"><button type="button" id="pppoe-options-save">Save settings</button><button type="button" id="pppoe-options-review">Review without restart</button><button type="button" id="pppoe-options-recommended">Use recommended values</button><button type="button" id="pppoe-options-reload">Discard edits / reload</button></div>';
+ byId('pppoe-status').after(pppOptionToolbar);
+ 
+ const pppTabBar=byId('pppoe-servers-tab').parentElement ;
+@@ -976,14 +982,14 @@
+ const diagnosticButton=text('button','Run checks')                     ;diagnosticButton.type='button';diagnosticButton.id='pppoe-run-diagnostics';byId('pppoe-diagnostics-view').append(diagnosticButton);const diagnosticRows=document.createElement('div');diagnosticRows.id='pppoe-diagnostic-results';diagnosticRows.setAttribute('role','status');byId('pppoe-diagnostics-view').append(diagnosticRows,text('p','Subscriber test checklist: valid login → wrong password → duplicate login on this and another NAS → unplug router → reconnect → RADIUS disconnect → confirm Start/Interim/Stop. Run disruptive tests with a dedicated test account.'));
+ function pppOptionField(key       ){return byId('pppoe-option-'+key)                                      }
+ function defaultPPPClientOptions(id       )           {return {auth_mode:'local',radius_host:'192.168.254.10',nas_ip:'192.168.20.2',nas_id:'fibernetlb-accel20-'+id,auth_port:1812,acct_port:1813,timeout:3,retries:3,single_session:'deny',ignore_case:false,max_sessions:8192,echo_interval:20,echo_timeout:120,interim:60,jitter:5,acct_timeout:0,acct_on:false,coa:false,coa_port:1700,verbose:false}}
+-function fillPPPOptions(){pppOptionLoaded=pppView.revision;pppOptionDirty=false;const o=pppView.common||defaultPPPClientOptions(0);for(const g of pppOptionGroups)for(const f of g.fields){const el=pppOptionField(f.key);el.disabled=!pppReady||f.key==='acct_on';el.removeAttribute('aria-invalid');if(el instanceof HTMLInputElement&&el.type==='checkbox')el.checked=f.key==='acct_on'?false:!!o[f.key];else el.value=f.type==='password'?'':String(o[f.key]??'');if(f.type==='password')el.setAttribute('placeholder',(f.key==='secret'?o.has_secret:o.has_coa_secret)?'Stored — leave blank to keep':'No secret stored')};put('pppoe-options-state','Shared by all '+pppView.servers.length+' server profiles. Save stores a draft; Review activation confirms changes for enabled servers.');diagnosticRows.replaceChildren()}
++function fillPPPOptions(){pppOptionLoaded=pppView.revision;pppOptionDirty=false;const o=pppView.common||defaultPPPClientOptions(0);for(const g of pppOptionGroups)for(const f of g.fields){const el=pppOptionField(f.key);el.disabled=!pppReady||f.key==='acct_on';el.removeAttribute('aria-invalid');if(el instanceof HTMLInputElement&&el.type==='checkbox')el.checked=f.key==='acct_on'?false:!!o[f.key];else el.value=f.type==='password'?'':String(o[f.key]??'');if(f.type==='password')el.setAttribute('placeholder',(f.key==='secret'?o.has_secret:o.has_coa_secret)?'Stored — leave blank to keep':'No secret stored')};put('pppoe-options-state','Shared by all '+pppView.servers.length+' server profiles. Save stores a draft. Review without restart applies NAS/RADIUS connection fields; review other changes per server.');diagnosticRows.replaceChildren()}
+ function renderPPPOptionPicker(){if(!pppOptionDirty&&pppReady)fillPPPOptions();renderSharedPools()}
+ function showPPPSettings(_id=0,key='connection'){showTab('pppoe');showPPPView(key)}
+ function readPPPOptions()           {const o={}              ;for(const g of pppOptionGroups)for(const f of g.fields){const el=pppOptionField(f.key);(o       )[f.key]=f.type==='checkbox'?(el                    ).checked:f.type==='number'?Number(el.value):el.value.trim()};return o}
+-byId('pppoe-options-save').addEventListener('click',async()=>{if(pppOptionBusy||pppBusy)return;if(!pppReady)return;setPPPOptionBusy(true);try{pppView=await configRequest         ('/api/pppoe/save-options',{revision:pppView.revision,options:readPPPOptions()});renderPPPView();fillPPPOptions();put('pppoe-options-state','Shared settings saved for all current and future servers. Review activation when ready.')}catch(err){const e=err               ;put('pppoe-options-state',e.message);const first=Object.entries(e.fields||{})[0];if(first){const [key,message]=first,g=pppOptionGroups.find(g=>g.fields.some(f=>f.key===key));if(g){showPPPView(g.key);const el=pppOptionField(key);el.setAttribute('aria-invalid','true');el.focus()}put('pppoe-options-state',message)}}finally{setPPPOptionBusy(false)}});
++byId('pppoe-options-save').addEventListener('click',async()=>{if(pppOptionBusy||pppBusy)return;if(!pppReady)return;setPPPOptionBusy(true);try{pppView=await configRequest         ('/api/pppoe/save-options',{revision:pppView.revision,options:readPPPOptions()});renderPPPView();fillPPPOptions();put('pppoe-options-state','Shared RADIUS draft saved. Review without restart applies only NAS/RADIUS connection fields; other edits need separate server review.')}catch(err){const e=err               ;put('pppoe-options-state',e.message);const first=Object.entries(e.fields||{})[0];if(first){const [key,message]=first,g=pppOptionGroups.find(g=>g.fields.some(f=>f.key===key));if(g){showPPPView(g.key);const el=pppOptionField(key);el.setAttribute('aria-invalid','true');el.focus()}put('pppoe-options-state',message)}}finally{setPPPOptionBusy(false)}});
+ byId('pppoe-options-recommended').addEventListener('click',()=>{if(!pppReady)return;const values={auth_mode:'radius',radius_host:'192.168.254.10',nas_ip:'192.168.20.2',timeout:3,retries:3,single_session:'deny',echo_interval:10,echo_timeout:40,interim:60,jitter:5,acct_timeout:0,acct_on:false,coa:true,coa_port:1700,verbose:false};for(const [key,v] of Object.entries(values)){const el=pppOptionField(key);if(typeof v==='boolean')(el                    ).checked=v;else el.value=String(v)}pppOptionDirty=true;put('pppoe-options-state','Recommended values filled. Enter the NAS and CoA secrets once for all servers. Save before activation.')});
+ byId('pppoe-options-reload').addEventListener('click',async()=>{if(pppOptionBusy||pppBusy)return;await loadPPP();if(dashboardCanCollect())fillPPPOptions()});
+-byId('pppoe-options-review').addEventListener('click',()=>{if(pppOptionDirty){put('pppoe-options-state','Save settings before reviewing activation.');return}void reviewPPPServer(0)});
++byId('pppoe-options-review').addEventListener('click',()=>{if(pppOptionDirty){put('pppoe-options-state','Save settings before reviewing the NAS/RADIUS reload.');return}void reviewPPPServer(0)});
+ diagnosticButton.addEventListener('click',async()=>{if(pppOptionBusy)return;pppOptionBusy=true;diagnosticButton.disabled=true;try{const result=await configRequest                                                     ('/api/pppoe/diagnostics',{});diagnosticRows.replaceChildren();for(const check of result.checks){const card=document.createElement('section');card.append(text('h3',check.name+' · '+check.state),text('pre',check.detail));diagnosticRows.append(card)}}catch(e){if(dashboardIsPause(e))return;diagnosticRows.replaceChildren(text('p',(e         ).message))}finally{pppOptionBusy=false;diagnosticButton.disabled=false}});
+ 
+ function handlePPPOptionError(e            ,id       ){const match=Object.entries(e.fields||{}).find(([key])=>pppOptionGroups.some(g=>g.fields.some(f=>f.key===key)));if(!match)return false;const [key,message]=match;showPPPSettings(id,pppOptionGroups.find(g=>g.fields.some(f=>f.key===key)) .key);put('pppoe-options-state',message);pppOptionField(key).focus();return true}
