@@ -1,0 +1,423 @@
+--- a/coa_relay.go
++++ b/coa_relay.go
+@@ -35,4 +35,68 @@
+ func readCoATargets(root string)map[string][]coaTarget{out:=map[string][]coaTarget{};for id:=1;id<=maxPPPServers;id++{path:=filepath.Join(root,strconv.Itoa(id),"accel-ppp.conf");b,e:=os.ReadFile(path);if e!=nil{continue};v:=readINIValues(string(b));if v["dashboard-radius.shared"]!="1"{continue};nas:=net.ParseIP(v["radius.nas-ip-address"]);parts:=strings.Split(v["radius.server"],",");if nas==nil||nas.To4()==nil||len(parts)<2||net.ParseIP(parts[0])==nil{continue};backend,secret,ok:=strings.Cut(v["radius.dae-server"],",");if !ok||backend!=fmt.Sprintf("127.0.0.1:%d",30000+id)||!radiusSecretValid(secret){continue};port,e:=strconv.Atoi(v["dashboard-radius.coa-port"]);if e!=nil||port<1024||port>65535{continue};address:=net.JoinHostPort(nas.String(),strconv.Itoa(port));entries:=radiusServerEntries(string(b));guard:=0;if v["dashboard-radius.sequential"]=="1"{guard=id;entries=nil;for _,host:=range strings.Split(v["dashboard-radius.sequential-upstreams"],","){if net.ParseIP(host)!=nil{entries=append(entries,host+",unused")}}};for _,entry:=range entries{fields:=strings.Split(entry,",");if len(fields)>=2&&net.ParseIP(fields[0])!=nil{out[address]=append(out[address],coaTarget{fields[0],secret,backend,guard})}}};return out}
+ func runCoARelay(){runCoARelayAt("/etc/accel-ppp/servers")}
+-func runCoARelayAt(root string){listeners:=map[string]*coaListener{};readyKey:="";for{wanted:=readCoATargets(root);for address,l:=range listeners{if _,ok:=wanted[address];!ok{l.conn.Close();delete(listeners,address)}};for address,targets:=range wanted{if l,ok:=listeners[address];ok{l.mu.Lock();if !sameCoATargets(l.targets,targets){l.cache=map[[32]byte]coaCached{}};l.targets=targets;l.mu.Unlock();continue};peer,e:=net.ResolveUDPAddr("udp4",address);if e!=nil{continue};conn,e:=net.ListenUDP("udp4",peer);if e!=nil{log.Printf("CoA listener %s unavailable: %v",address,e);continue};l:=&coaListener{conn:conn,targets:targets,cache:map[[32]byte]coaCached{},slots:make(chan struct{},8)};listeners[address]=l;go l.serve()};sequential:=sequentialCoATargets(wanted);ready:=len(sequential)>0;for address:=range sequential{if listeners[address]==nil{ready=false}};if ready{digest:=sequentialCoADigest(sequential);if digest!=readyKey{if start,e:=processStartFile("/proc/self/stat");e==nil{if writeSequentialCoAReady(sequentialCoAReadyPath,os.Getpid(),start,digest)==nil{readyKey=digest}}}}else{readyKey=""};time.Sleep(2*time.Second)}}
++func runCoARelayAt(root string) {
++    listeners := map[string]*coaListener{}
++    var readyDigest, componentSHA string
++    for {
++        wanted := readCoATargets(root)
++        for address, listener := range listeners {
++            if _, ok := wanted[address]; !ok {
++                listener.conn.Close()
++                delete(listeners, address)
++            }
++        }
++        for address, targets := range wanted {
++            if listener, ok := listeners[address]; ok {
++                listener.mu.Lock()
++                if !sameCoATargets(listener.targets, targets) {
++                    listener.cache = map[[32]byte]coaCached{}
++                }
++                listener.targets = targets
++                listener.mu.Unlock()
++                continue
++            }
++            peer, err := net.ResolveUDPAddr("udp4", address)
++            if err != nil {
++                continue
++            }
++            conn, err := net.ListenUDP("udp4", peer)
++            if err != nil {
++                log.Printf("CoA listener %s unavailable: %v", address, err)
++                continue
++            }
++            listener := &coaListener{conn: conn, targets: targets, cache: map[[32]byte]coaCached{}, slots: make(chan struct{}, 8)}
++            listeners[address] = listener
++            go listener.serve()
++        }
++
++        guarded := sequentialCoATargets(wanted)
++        ready := len(guarded) > 0
++        for address := range guarded {
++            if listeners[address] == nil {
++                ready = false
++                break
++            }
++        }
++        if !ready {
++            readyDigest = ""
++        } else {
++            digest := sequentialCoADigest(guarded)
++            if digest != readyDigest {
++                // Hash this process's executable since the configuration
++                // agent cannot read another service's /proc/PID/exe.
++                if componentSHA == "" {
++                    componentSHA, _ = runningCoASHA()
++                }
++                start, err := processStartFile("/proc/self/stat")
++                if componentSHA != "" && err == nil {
++                    receipt := sequentialCoAReady{PID: os.Getpid(), Start: start, Digest: digest, ComponentSHA: componentSHA}
++                    if writeSequentialCoAReady(sequentialCoAReadyPath, receipt) == nil {
++                        readyDigest = digest
++                    }
++                }
++            }
++        }
++        time.Sleep(2 * time.Second)
++    }
++}
+ func sameCoATargets(a,b []coaTarget)bool{if len(a)!=len(b){return false};for i:=range a{if a[i]!=b[i]{return false}};return true}
+--- a/ppp_radius_backups.ts
++++ b/ppp_radius_backups.ts
+@@ -16,12 +16,15 @@
+  const rows=byId('radius-backup-rows');rows.replaceChildren();const sequential=(pppOptionField('radius_reject_fallback') as HTMLInputElement).checked;const readyLabel=pppOptionField('radius_replicas_ready').closest('label');if(readyLabel)readyLabel.hidden=sequential;
+  (byId('radius-backup-add') as HTMLButtonElement).disabled=radiusBackupBusy||radiusBackupDraft.length>=7;
++ const appliedBackups=new Set(pppView.radius_applied_backups);
+  for(const [index,b] of radiusBackupDraft.entries()){
+-  const row=document.createElement('tr');row.append(text('td',b.host),text('td',b.enabled?'Enabled · pending review':'Disabled'));
++  const active=appliedBackups.has(b.host);
++  const state=active?(b.enabled?'Applied':'Disable pending review'):(b.enabled?'Enabled · pending review':'Disabled');
++  const row=document.createElement('tr');row.append(text('td',b.host),text('td',state));
+   const actions=document.createElement('td');
+   for(const [label,action] of [['Edit',()=>openRadiusBackup(index)],[b.enabled?'Disable':'Enable',()=>{b.enabled=!b.enabled;markRadiusBackupDirty()}],['Delete',()=>{radiusBackupDraft.splice(index,1);markRadiusBackupDirty()}]] as [string,()=>void][]){const button=text('button',label) as HTMLButtonElement;button.type='button';button.disabled=radiusBackupBusy;button.addEventListener('click',action);actions.append(button)}
+   row.append(actions);rows.append(row);
+  }
+- if(!radiusBackupDraft.length){const row=document.createElement('tr'),cell=text('td','No backup configured. Current primary remains unchanged.');cell.setAttribute('colspan','3');row.append(cell);rows.append(row)}
+- put('radius-backup-status',radiusBackupDraft.filter(b=>b.enabled).length+' enabled backup(s) in draft. '+(sequential?'Sequential: primary first, then backup after any rejection or timeout.':'Outage failover: a healthy rejection is final.')+' Shared credentials and ports apply to every server.');
++ if(!radiusBackupDraft.length){const row=document.createElement('tr'),cell=text('td','No backup in the draft.');cell.setAttribute('colspan','3');row.append(cell);rows.append(row)}
++ put('radius-backup-status',radiusBackupDraft.filter(b=>b.enabled).length+' enabled backup(s) in draft. '+(sequential?'Sequential: primary first, then backup after any rejection or timeout.':'Outage failover: a healthy rejection is final.')+(appliedBackups.size?' Applied backups: '+[...appliedBackups].join(', ')+'.':'')+' Shared credentials and ports apply to every server.');
+ }
+ function openRadiusBackup(index:number){
+--- a/ppp_shared.go
++++ b/ppp_shared.go
+@@ -78,5 +78,5 @@
+ 		users = append(users, map[string]any{"server": 0, "username": u.Username, "enabled": u.Enabled, "has_password": u.Password != ""})
+ 	}
+-	return map[string]any{"max_servers": maxPPPServers, "revision": a.ppp.Revision, "servers": servers, "users": users, "common": publicPPPOptions(a.commonPPPOptions()), "shared_pools": a.ppp.Pools, "shared_saved": a.ppp.Common != nil}
++	return map[string]any{"max_servers": maxPPPServers, "revision": a.ppp.Revision, "servers": servers, "users": users, "common": publicPPPOptions(a.commonPPPOptions()), "shared_pools": a.ppp.Pools, "shared_saved": a.ppp.Common != nil, "radius_applied_backups": a.appliedSequentialBackups()}
+ }
+ func (a *configAgent) saveSharedPPPOptions(w http.ResponseWriter, r *http.Request) {
+--- a/pppoe.ts
++++ b/pppoe.ts
+@@ -2,5 +2,5 @@
+ type PPPServer={thread_count?:number;burst_defaults?:{padi_limit:number;max_starting:number};pool_override?:PPPPoolPair;sid_uppercase?:boolean;pending?:boolean;options?:PPPOptions;disabled?:boolean;id:number;name:string;interface:string;local_pool:string;remote_pool:string;service_mode:string;service_name:string;dns:string;revision:number;applied_revision:number};
+ type PPPUser={server:number;username:string;enabled:boolean;has_password?:boolean};
+-type PPPView={common?:PPPOptions;shared_pools?:{local_id:number;remote_id:number};shared_saved?:boolean;revision:number;servers:PPPServer[];users:PPPUser[];csrf?:string};
++type PPPView={common?:PPPOptions;radius_applied_backups?:string[];shared_pools?:{local_id:number;remote_id:number};shared_saved?:boolean;revision:number;servers:PPPServer[];users:PPPUser[];csrf?:string};
+ type PPPPlan={mode?:string;all?:boolean;token:string;changes:string[];config:string};
+ let pppUserPage=1,pppSelectedServer=0,pppEditorRequest=0;
+@@ -48,6 +48,33 @@
+  }finally{pppSetBusy(false);if(shared)setPPPOptionBusy(false)}
+ }
+-byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm') as HTMLButtonElement).disabled=!(byId('pppoe-ack') as HTMLInputElement).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
+-byId('pppoe-confirm').addEventListener('click',async()=>{if(pppBusy||!pppPlan)return;pppSetBusy(true);(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;(byId('pppoe-cancel') as HTMLButtonElement).disabled=true;try{pppView=await configRequest<PPPView>(pppPlan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:pppPlan.token,confirm:true});const reloaded=pppPlan.mode==='nas-reload';pppDialog.close();pppPlan=null;renderPPPView();put('pppoe-status',reloaded?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');if(reloaded)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.')}catch(e){pppPlan=null;put('pppoe-apply-status',(e as Error).message)}finally{pppSetBusy(false);(byId('pppoe-cancel') as HTMLButtonElement).disabled=false}});
++byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm') as HTMLButtonElement).disabled=pppBusy||!pppPlan||!(byId('pppoe-ack') as HTMLInputElement).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
++async function applyReviewedPPPServer(){
++ const plan=pppPlan;
++ if(pppBusy||!plan||!(byId('pppoe-ack') as HTMLInputElement).checked)return;
++ const reloadOnly=plan.mode==='nas-reload';
++ const confirm=byId('pppoe-confirm') as HTMLButtonElement;
++ const cancel=byId('pppoe-cancel') as HTMLButtonElement;
++ pppSetBusy(true);
++ confirm.disabled=true;
++ cancel.disabled=true;
++ if(reloadOnly)put('pppoe-apply-status','Applying the reviewed RADIUS settings. This may take a few minutes.');
++ try{
++  pppView=await configRequest<PPPView>(plan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:plan.token,confirm:true});
++  pppDialog.close();
++  pppPlan=null;
++  renderPPPView();
++  put('pppoe-status',reloadOnly?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');
++  if(reloadOnly)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.');
++ }catch(error){
++  pppPlan=null;
++  const message=error instanceof Error?error.message:String(error);
++  put('pppoe-apply-status',message);
++  if(reloadOnly)put('pppoe-options-state',message);
++ }finally{
++  pppSetBusy(false);
++  cancel.disabled=false;
++ }
++}
++byId('pppoe-confirm').addEventListener('click',applyReviewedPPPServer);
+ async function checkPPPServer(id:number){if(pppBusy)return;pppSelectedServer=id;pppSetBusy(true);try{const d=await configRequest<{active:boolean;stats:string}>('/api/pppoe/status',{id});byId('pppoe-live-status').hidden=false;put('pppoe-live-status',(pppView.servers.find(s=>s.id===id)?.name||'Server')+'\n'+d.stats)}catch(e){pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
+ 
+--- a/radius_sequential_activation.go
++++ b/radius_sequential_activation.go
+@@ -126,4 +126,18 @@
+ 	return &result, nil
+ }
++
++func (a *configAgent) appliedSequentialBackups() []string {
++	hosts := []string{}
++	commit, err := readSequentialCommit(a.state)
++	if err != nil || commit == nil || commit.Phase != "active" {
++		return hosts
++	}
++	for index, upstream := range commit.Config.Upstreams {
++		if index > 0 {
++			hosts = append(hosts, upstream.Host)
++		}
++	}
++	return hosts
++}
+ func withSequentialServer(cfg string, s PPPServer, state string) (string, error) {
+ 	o := optionsFor(s)
+@@ -608,4 +622,5 @@
+ 	}
+ 	seeds := map[sequentialIdentity]bool{}
++	stage = "verify existing RADIUS session ownership"
+ 	if e = a.seedSequentialSessions(ctx, p, seeds, false); e != nil {
+ 		return e
+--- a/radius_sequential_activation_test.go
++++ b/radius_sequential_activation_test.go
+@@ -137,9 +137,6 @@
+ 		t.Fatal(e)
+ 	}
+-	executable, e := os.Executable()
++	componentSHA, e := a.sequentialSelfSHA()
+ 	if e != nil {
+-		t.Fatal(e)
+-	}
+-	if e = os.Symlink(executable, a.engine.path("/proc/4242/exe")); e != nil {
+ 		t.Fatal(e)
+ 	}
+@@ -163,5 +160,5 @@
+ 						digest = "wrong-loaded-targets"
+ 					}
+-					if e = writeSequentialCoAReady(a.engine.path(sequentialCoAReadyPath), 4242, "424242", digest); e != nil {
++					if e = writeSequentialCoAReady(a.engine.path(sequentialCoAReadyPath), sequentialCoAReady{4242, "424242", digest, componentSHA}); e != nil {
+ 						return "", e
+ 					}
+@@ -230,4 +227,8 @@
+ 	if !control.state() {
+ 		t.Fatal("fallback not armed")
++	}
++	applied, _ := a.pppView()["radius_applied_backups"].([]string)
++	if len(applied) != 1 || applied[0] != "192.0.2.18" {
++		t.Fatal("the committed backup was not reported as applied", applied)
+ 	}
+ 	commit, e := readSequentialCommit(a.state)
+--- a/radius_sequential_coa_ready.go
++++ b/radius_sequential_coa_ready.go
+@@ -13,4 +13,5 @@
+ 	"strconv"
+ 	"strings"
++	"syscall"
+ 	"time"
+ )
+@@ -19,7 +20,8 @@
+ 
+ type sequentialCoAReady struct {
+-	PID    int    `json:"pid"`
+-	Start  string `json:"start"`
+-	Digest string `json:"digest"`
++	PID          int    `json:"pid"`
++	Start        string `json:"start"`
++	Digest       string `json:"digest"`
++	ComponentSHA string `json:"component_sha256"`
+ }
+ 
+@@ -70,5 +72,5 @@
+ 	return fields[19], nil
+ }
+-func writeSequentialCoAReady(path string, pid int, start, digest string) error {
++func writeSequentialCoAReady(path string, ready sequentialCoAReady) error {
+ 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+ 	defer cancel()
+@@ -79,9 +81,40 @@
+ 		}
+ 	}
+-	raw, e := json.Marshal(sequentialCoAReady{pid, start, digest})
++	raw, e := json.Marshal(ready)
+ 	if e != nil {
+ 		return e
+ 	}
+ 	return atomicFile(path, raw, 0600)
++}
++
++func runningCoASHA() (string, error) {
++	executable, err := os.Open("/proc/self/exe")
++	if err != nil {
++		return "", err
++	}
++	defer executable.Close()
++	hash := sha256.New()
++	if _, err := io.Copy(hash, executable); err != nil {
++		return "", err
++	}
++	return hex.EncodeToString(hash.Sum(nil)), nil
++}
++
++func readSequentialCoAReady(path string) (sequentialCoAReady, error) {
++	var ready sequentialCoAReady
++	info, err := os.Lstat(path)
++	if err != nil {
++		return ready, err
++	}
++	stat, ok := info.Sys().(*syscall.Stat_t)
++	if !ok || stat.Uid != uint32(os.Geteuid()) || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 4096 {
++		return ready, errors.New("Invalid owner-aware CoA readiness receipt")
++	}
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return ready, err
++	}
++	err = json.Unmarshal(raw, &ready)
++	return ready, err
+ }
+ func (a *configAgent) verifySequentialCoA(ctx context.Context, plan *nasReloadPlan) error {
+@@ -133,14 +166,4 @@
+ 		return e
+ 	}
+-	executable, e := os.Open(a.engine.path("/proc/" + strconv.Itoa(pid) + "/exe"))
+-	if e != nil {
+-		return e
+-	}
+-	h := sha256.New()
+-	_, copyErr := io.Copy(h, executable)
+-	executable.Close()
+-	if copyErr != nil || hex.EncodeToString(h.Sum(nil)) != componentSHA {
+-		return errors.New("CoA relay build differs from the reviewed component")
+-	}
+ 	if len(targets) == 0 {
+ 		return errors.New("No owner-guarded CoA targets are configured")
+@@ -150,7 +173,6 @@
+ 	defer deadline.Stop()
+ 	for {
+-		data, e := os.ReadFile(a.engine.path(sequentialCoAReadyPath))
+-		var ready sequentialCoAReady
+-		if e == nil && len(data) < 4096 && json.Unmarshal(data, &ready) == nil && ready.PID == pid && ready.Start == start && ready.Digest == digest {
++		ready, e := readSequentialCoAReady(a.engine.path(sequentialCoAReadyPath))
++		if e == nil && ready.PID == pid && ready.Start == start && ready.Digest == digest && ready.ComponentSHA == componentSHA {
+ 			now, e := processStartFile(a.engine.path("/proc/" + strconv.Itoa(pid) + "/stat"))
+ 			if e == nil && now == start {
+@@ -162,5 +184,5 @@
+ 			return ctx.Err()
+ 		case <-deadline.C:
+-			return errors.New("CoA ownership filters did not prove complete readiness")
++			return errors.New("The CoA relay did not report the reviewed build and all ownership filters")
+ 		case <-time.After(50 * time.Millisecond):
+ 		}
+--- a/radius_sequential_native_test.go
++++ b/radius_sequential_native_test.go
+@@ -79,4 +79,10 @@
+ 	t.Cleanup(func() { kill(proxy); kill(coa) })
+ 	spawn := func(name string, args ...string) (*exec.Cmd, error) {
++		if len(args) == 1 && args[0] == "--coa-relay" {
++			// Exercise the production permission boundary using a different
++			// group and a relay with no capabilities.
++			args = []string{"--regid=isp-config", "--clear-groups", "--bounding-set=-all", "--no-new-privs", name, "--coa-relay"}
++			name = "/usr/bin/setpriv"
++		}
+ 		cmd := exec.Command(name, args...)
+ 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+@@ -210,4 +216,12 @@
+ 		t.Fatal(e)
+ 	}
++	path := fmt.Sprintf("/proc/%d/exe", coa.Process.Pid)
++	if _, err := os.Stat(path); err != nil {
++		t.Fatal("relay executable must be present for the permission check", err)
++	}
++	denied, err := exec.Command("/usr/bin/setpriv", "--reuid=0", "--regid=0", "--clear-groups", "--bounding-set=-all,+dac_override,+fowner,+net_admin", "--no-new-privs", "/usr/bin/sha256sum", path).CombinedOutput()
++	if err == nil || !strings.Contains(string(denied), "Permission denied") {
++		t.Fatalf("test did not reproduce the cross-service executable restriction: %v, %s", err, denied)
++	}
+ 	after, e = actualCLI(ctx, []string{"-H", "127.0.0.1", "-p", "2001", "show sessions username,ifname,sid,ip,state"})
+ 	if e != nil || after != before {
+@@ -270,5 +284,5 @@
+ 		t.Fatal("fallback not committed", e)
+ 	}
+-	report := map[string]any{"reload_only_controller_passed": true, "real_precommit_rollback_preserved_session": true, "real_success_preserved_session": true, "same_nas_process": true, "non_connection_config_byte_equal": true, "coa_readiness_barrier_verified": true, "new_backup_session_verified": true, "production_service_manager_calls": 0, "synthetic_nas_pid": in.NASPID, "private_cli_port": strconv.Itoa(2001)}
++	report := map[string]any{"reload_only_controller_passed": true, "real_precommit_rollback_preserved_session": true, "real_success_preserved_session": true, "same_nas_process": true, "non_connection_config_byte_equal": true, "coa_readiness_barrier_verified": true, "cross_service_executable_read_denied": true, "new_backup_session_verified": true, "production_service_manager_calls": 0, "synthetic_nas_pid": in.NASPID, "private_cli_port": strconv.Itoa(2001)}
+ 	data, _ := json.MarshalIndent(report, "", "  ")
+ 	if e = os.WriteFile(filepath.Join(in.Root, "controller-result.json"), data, 0600); e != nil {
+--- a/radius_sequential_test.go
++++ b/radius_sequential_test.go
+@@ -5,8 +5,26 @@
+ 	"encoding/json"
+ 	"net"
++	"os"
+ 	"path/filepath"
+ 	"strings"
+ 	"testing"
+ )
++
++func TestSequentialReadyReceiptRejectsPublicMode(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "ready.json")
++	ready := sequentialCoAReady{PID: 321, Start: "123", Digest: "routes", ComponentSHA: "build"}
++	if err := writeSequentialCoAReady(path, ready); err != nil {
++		t.Fatal(err)
++	}
++	if actual, err := readSequentialCoAReady(path); err != nil || actual != ready {
++		t.Fatalf("incorrect receipt: %+v, %v", actual, err)
++	}
++	if err := os.Chmod(path, 0644); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := readSequentialCoAReady(path); err == nil {
++		t.Fatal("accepted a non-private readiness receipt")
++	}
++}
+ 
+ func TestSequentialOwnerLookupIsExactAndFailsClosed(t *testing.T) {
+--- a/web/app.js
++++ b/web/app.js
+@@ -740,6 +740,33 @@
+  }finally{pppSetBusy(false);if(shared)setPPPOptionBusy(false)}
+ }
+-byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm')                     ).disabled=!(byId('pppoe-ack')                    ).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
+-byId('pppoe-confirm').addEventListener('click',async()=>{if(pppBusy||!pppPlan)return;pppSetBusy(true);(byId('pppoe-confirm')                     ).disabled=true;(byId('pppoe-cancel')                     ).disabled=true;try{pppView=await configRequest         (pppPlan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:pppPlan.token,confirm:true});const reloaded=pppPlan.mode==='nas-reload';pppDialog.close();pppPlan=null;renderPPPView();put('pppoe-status',reloaded?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');if(reloaded)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.')}catch(e){pppPlan=null;put('pppoe-apply-status',(e         ).message)}finally{pppSetBusy(false);(byId('pppoe-cancel')                     ).disabled=false}});
++byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm')                     ).disabled=pppBusy||!pppPlan||!(byId('pppoe-ack')                    ).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
++async function applyReviewedPPPServer(){
++ const plan=pppPlan;
++ if(pppBusy||!plan||!(byId('pppoe-ack')).checked)return;
++ const reloadOnly=plan.mode==='nas-reload';
++ const confirm=byId('pppoe-confirm');
++ const cancel=byId('pppoe-cancel');
++ pppSetBusy(true);
++ confirm.disabled=true;
++ cancel.disabled=true;
++ if(reloadOnly)put('pppoe-apply-status','Applying the reviewed RADIUS settings. This may take a few minutes.');
++ try{
++  pppView=await configRequest(plan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:plan.token,confirm:true});
++  pppDialog.close();
++  pppPlan=null;
++  renderPPPView();
++  put('pppoe-status',reloadOnly?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');
++  if(reloadOnly)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.');
++ }catch(error){
++  pppPlan=null;
++  const message=error instanceof Error?error.message:String(error);
++  put('pppoe-apply-status',message);
++  if(reloadOnly)put('pppoe-options-state',message);
++ }finally{
++  pppSetBusy(false);
++  cancel.disabled=false;
++ }
++}
++byId('pppoe-confirm').addEventListener('click',applyReviewedPPPServer);
+ async function checkPPPServer(id       ){if(pppBusy)return;pppSelectedServer=id;pppSetBusy(true);try{const d=await configRequest                               ('/api/pppoe/status',{id});byId('pppoe-live-status').hidden=false;put('pppoe-live-status',(pppView.servers.find(s=>s.id===id)?.name||'Server')+'\n'+d.stats)}catch(e){pppError(e,pppServerForm)}finally{pppSetBusy(false)}}
+ 
+@@ -2568,12 +2595,15 @@
+  const rows=byId('radius-backup-rows');rows.replaceChildren();const sequential=pppOptionField('radius_reject_fallback').checked;const readyLabel=pppOptionField('radius_replicas_ready').closest('label');if(readyLabel)readyLabel.hidden=sequential;
+  (byId('radius-backup-add')                     ).disabled=radiusBackupBusy||radiusBackupDraft.length>=7;
++ const appliedBackups=new Set(pppView.radius_applied_backups);
+  for(const [index,b] of radiusBackupDraft.entries()){
+-  const row=document.createElement('tr');row.append(text('td',b.host),text('td',b.enabled?'Enabled · pending review':'Disabled'));
++  const active=appliedBackups.has(b.host);
++  const state=active?(b.enabled?'Applied':'Disable pending review'):(b.enabled?'Enabled · pending review':'Disabled');
++  const row=document.createElement('tr');row.append(text('td',b.host),text('td',state));
+   const actions=document.createElement('td');
+   for(const [label,action] of [['Edit',()=>openRadiusBackup(index)],[b.enabled?'Disable':'Enable',()=>{b.enabled=!b.enabled;markRadiusBackupDirty()}],['Delete',()=>{radiusBackupDraft.splice(index,1);markRadiusBackupDirty()}]]                       ){const button=text('button',label)                     ;button.type='button';button.disabled=radiusBackupBusy;button.addEventListener('click',action);actions.append(button)}
+   row.append(actions);rows.append(row);
+  }
+- if(!radiusBackupDraft.length){const row=document.createElement('tr'),cell=text('td','No backup configured. Current primary remains unchanged.');cell.setAttribute('colspan','3');row.append(cell);rows.append(row)}
+- put('radius-backup-status',radiusBackupDraft.filter(b=>b.enabled).length+' enabled backup(s) in draft. '+(sequential?'Sequential: primary first, then backup after any rejection or timeout.':'Outage failover: a healthy rejection is final.')+' Shared credentials and ports apply to every server.');
++ if(!radiusBackupDraft.length){const row=document.createElement('tr'),cell=text('td','No backup in the draft.');cell.setAttribute('colspan','3');row.append(cell);rows.append(row)}
++ put('radius-backup-status',radiusBackupDraft.filter(b=>b.enabled).length+' enabled backup(s) in draft. '+(sequential?'Sequential: primary first, then backup after any rejection or timeout.':'Outage failover: a healthy rejection is final.')+(appliedBackups.size?' Applied backups: '+[...appliedBackups].join(', ')+'.':'')+' Shared credentials and ports apply to every server.');
+ }
+ function openRadiusBackup(index       ){

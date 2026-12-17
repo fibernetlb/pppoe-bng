@@ -1,7 +1,5 @@
 # PPPoE BNG updates
 
-The v2026.12.17.4 update adds [optional sequential RADIUS authentication](SEQUENTIAL-RADIUS.md) to the [primary and backup server editor](MULTI-RADIUS.md). Each new login starts with the primary. Operators may allow the next server to approve a rejected or timed-out login. Read the suspension and accounting implications before enabling this option.
+The v2026.12.17.5 signed update fixes [sequential RADIUS Apply and CoA readiness](RADIUS-APPLY-REPAIR.md). It also shows progress during Apply and distinguishes saved drafts from applied backup settings.
 
-Installation leaves PPPoE services, rates, NetFlow and active authentication settings unchanged. Activation requires a separate review.
-
-[Source changes from v2026.12.17.3](sequential-radius.patch)
+See [sequential RADIUS setup and recovery](SEQUENTIAL-RADIUS.md) and the [source patch from v2026.12.17.4](radius-apply-repair.patch).
