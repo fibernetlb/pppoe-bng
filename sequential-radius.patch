@@ -1,0 +1,2892 @@
+--- a/coa_relay.go
++++ b/coa_relay.go
+@@ -2,5 +2,5 @@
+ 
+ import("crypto/md5";"crypto/sha256";"crypto/subtle";"encoding/binary";"fmt";"log";"net";"os";"path/filepath";"strconv";"strings";"sync";"time")
+-type coaTarget struct{Source,Secret,Backend string}
++type coaTarget struct{Source,Secret,Backend string;GuardServer int}
+ type coaCached struct{Data []byte;At time.Time}
+ type coaListener struct{conn *net.UDPConn;mu sync.RWMutex;targets []coaTarget;cache map[[32]byte]coaCached;slots chan struct{}}
+@@ -9,8 +9,30 @@
+ func coaResponseValid(p,request []byte,secret string)bool{if !validRadiusPacket(p)||p[1]!=request[1]{return false};if request[0]==40&&p[0]!=41&&p[0]!=42{return false};if request[0]==43&&p[0]!=44&&p[0]!=45{return false};h:=md5.New();h.Write(p[:4]);h.Write(request[4:20]);h.Write(p[20:]);h.Write([]byte(secret));return subtle.ConstantTimeCompare(h.Sum(nil),p[4:20])==1}
+ func relayCoA(request []byte,targets []coaTarget)[]byte{type answer struct{data []byte;ok bool};answers:=make(chan answer,len(targets));for _,t:=range targets{go func(t coaTarget){peer,e:=net.ResolveUDPAddr("udp4",t.Backend);if e!=nil{answers<-answer{};return};conn,e:=net.DialUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)},peer);if e!=nil{answers<-answer{};return};defer conn.Close();conn.SetDeadline(time.Now().Add(1200*time.Millisecond));if _,e=conn.Write(request);e!=nil{answers<-answer{};return};buf:=make([]byte,4096);n,e:=conn.Read(buf);if e!=nil||!coaResponseValid(buf[:n],request,t.Secret){answers<-answer{};return};answers<-answer{append([]byte{},buf[:n]...),true}}(t)};var negative []byte;for range targets{a:=<-answers;if !a.ok{continue};if a.data[0]==41||a.data[0]==44{return a.data};negative=a.data};return negative}
+-func(l *coaListener)handle(packet []byte,peer *net.UDPAddr){defer func(){<-l.slots}();l.mu.RLock();targets:=append([]coaTarget{},l.targets...);l.mu.RUnlock();allowed:=[]coaTarget{};for _,t:=range targets{if peer.IP.String()==t.Source&&coaRequestValid(packet,t.Secret){allowed=append(allowed,t)}};if len(allowed)==0{return};key:=sha256.Sum256(append(append([]byte{},packet...),[]byte(peer.String())...));l.mu.RLock();cached,found:=l.cache[key];l.mu.RUnlock();if found&&time.Since(cached.At)<15*time.Second{l.conn.WriteToUDP(cached.Data,peer);return};reply:=relayCoA(packet,allowed);if len(reply)==0{return};l.mu.Lock();if len(l.cache)>=256{l.cache=map[[32]byte]coaCached{}};l.cache[key]=coaCached{reply,time.Now()};l.mu.Unlock();l.conn.WriteToUDP(reply,peer)}
++func(l *coaListener)handle(packet []byte,peer *net.UDPAddr){
++ defer func(){<-l.slots}()
++ l.mu.RLock();targets:=append([]coaTarget{},l.targets...);l.mu.RUnlock()
++ candidates:=[]coaTarget{}
++ for _,target:=range targets{if peer.IP.String()==target.Source&&coaRequestValid(packet,target.Secret){candidates=append(candidates,target)}}
++ if len(candidates)==0{return}
++ key:=sha256.Sum256(append(append([]byte{},packet...),[]byte(peer.String())...))
++ l.mu.RLock();cached,found:=l.cache[key];l.mu.RUnlock()
++ // An already-verified operation may be retransmitted after its session has
++ // stopped. Return its cached ACK without performing the operation again.
++ if found&&time.Since(cached.At)<15*time.Second{l.conn.WriteToUDP(cached.Data,peer);return}
++ allowed:=[]coaTarget{}
++ owner:=-1
++ for _,target:=range candidates{
++  if target.GuardServer==0{allowed=append(allowed,target);continue}
++  if owner<0{owner=sequentialCoAOwnerAt(sequentialControlSocket,target.Source,packet)}
++  if target.GuardServer==owner{allowed=append(allowed,target)}
++ }
++ if len(allowed)==0{return}
++ reply:=relayCoA(packet,allowed);if len(reply)==0{return}
++ l.mu.Lock();if len(l.cache)>=256{l.cache=map[[32]byte]coaCached{}};l.cache[key]=coaCached{reply,time.Now()};l.mu.Unlock()
++ l.conn.WriteToUDP(reply,peer)
++}
+ func(l *coaListener)serve(){buf:=make([]byte,4097);for{n,peer,e:=l.conn.ReadFromUDP(buf);if e!=nil{return};if n>4096{continue};select{case l.slots<-struct{}{}:go l.handle(append([]byte{},buf[:n]...),peer);default:}}}
+-func readCoATargets(root string)map[string][]coaTarget{out:=map[string][]coaTarget{};for id:=1;id<=maxPPPServers;id++{path:=filepath.Join(root,strconv.Itoa(id),"accel-ppp.conf");b,e:=os.ReadFile(path);if e!=nil{continue};v:=readINIValues(string(b));if v["dashboard-radius.shared"]!="1"{continue};nas:=net.ParseIP(v["radius.nas-ip-address"]);parts:=strings.Split(v["radius.server"],",");if nas==nil||nas.To4()==nil||len(parts)<2||net.ParseIP(parts[0])==nil{continue};backend,secret,ok:=strings.Cut(v["radius.dae-server"],",");if !ok||backend!=fmt.Sprintf("127.0.0.1:%d",30000+id)||!radiusSecretValid(secret){continue};port,e:=strconv.Atoi(v["dashboard-radius.coa-port"]);if e!=nil||port<1024||port>65535{continue};address:=net.JoinHostPort(nas.String(),strconv.Itoa(port));for _,entry:=range radiusServerEntries(string(b)){fields:=strings.Split(entry,",");if len(fields)>=2&&net.ParseIP(fields[0])!=nil{out[address]=append(out[address],coaTarget{fields[0],secret,backend})}}};return out}
++func readCoATargets(root string)map[string][]coaTarget{out:=map[string][]coaTarget{};for id:=1;id<=maxPPPServers;id++{path:=filepath.Join(root,strconv.Itoa(id),"accel-ppp.conf");b,e:=os.ReadFile(path);if e!=nil{continue};v:=readINIValues(string(b));if v["dashboard-radius.shared"]!="1"{continue};nas:=net.ParseIP(v["radius.nas-ip-address"]);parts:=strings.Split(v["radius.server"],",");if nas==nil||nas.To4()==nil||len(parts)<2||net.ParseIP(parts[0])==nil{continue};backend,secret,ok:=strings.Cut(v["radius.dae-server"],",");if !ok||backend!=fmt.Sprintf("127.0.0.1:%d",30000+id)||!radiusSecretValid(secret){continue};port,e:=strconv.Atoi(v["dashboard-radius.coa-port"]);if e!=nil||port<1024||port>65535{continue};address:=net.JoinHostPort(nas.String(),strconv.Itoa(port));entries:=radiusServerEntries(string(b));guard:=0;if v["dashboard-radius.sequential"]=="1"{guard=id;entries=nil;for _,host:=range strings.Split(v["dashboard-radius.sequential-upstreams"],","){if net.ParseIP(host)!=nil{entries=append(entries,host+",unused")}}};for _,entry:=range entries{fields:=strings.Split(entry,",");if len(fields)>=2&&net.ParseIP(fields[0])!=nil{out[address]=append(out[address],coaTarget{fields[0],secret,backend,guard})}}};return out}
+ func runCoARelay(){runCoARelayAt("/etc/accel-ppp/servers")}
+-func runCoARelayAt(root string){listeners:=map[string]*coaListener{};for{wanted:=readCoATargets(root);for address,l:=range listeners{if _,ok:=wanted[address];!ok{l.conn.Close();delete(listeners,address)}};for address,targets:=range wanted{if l,ok:=listeners[address];ok{l.mu.Lock();if !sameCoATargets(l.targets,targets){l.cache=map[[32]byte]coaCached{}};l.targets=targets;l.mu.Unlock();continue};peer,e:=net.ResolveUDPAddr("udp4",address);if e!=nil{continue};conn,e:=net.ListenUDP("udp4",peer);if e!=nil{log.Printf("CoA listener %s unavailable: %v",address,e);continue};l:=&coaListener{conn:conn,targets:targets,cache:map[[32]byte]coaCached{},slots:make(chan struct{},8)};listeners[address]=l;go l.serve()};time.Sleep(2*time.Second)}}
++func runCoARelayAt(root string){listeners:=map[string]*coaListener{};readyKey:="";for{wanted:=readCoATargets(root);for address,l:=range listeners{if _,ok:=wanted[address];!ok{l.conn.Close();delete(listeners,address)}};for address,targets:=range wanted{if l,ok:=listeners[address];ok{l.mu.Lock();if !sameCoATargets(l.targets,targets){l.cache=map[[32]byte]coaCached{}};l.targets=targets;l.mu.Unlock();continue};peer,e:=net.ResolveUDPAddr("udp4",address);if e!=nil{continue};conn,e:=net.ListenUDP("udp4",peer);if e!=nil{log.Printf("CoA listener %s unavailable: %v",address,e);continue};l:=&coaListener{conn:conn,targets:targets,cache:map[[32]byte]coaCached{},slots:make(chan struct{},8)};listeners[address]=l;go l.serve()};sequential:=sequentialCoATargets(wanted);ready:=len(sequential)>0;for address:=range sequential{if listeners[address]==nil{ready=false}};if ready{digest:=sequentialCoADigest(sequential);if digest!=readyKey{if start,e:=processStartFile("/proc/self/stat");e==nil{if writeSequentialCoAReady(sequentialCoAReadyPath,os.Getpid(),start,digest)==nil{readyKey=digest}}}}else{readyKey=""};time.Sleep(2*time.Second)}}
+ func sameCoATargets(a,b []coaTarget)bool{if len(a)!=len(b){return false};for i:=range a{if a[i]!=b[i]{return false}};return true}
+--- a/coa_relay_test.go
++++ b/coa_relay_test.go
+@@ -3,4 +3,4 @@
+ func coaTestRequest(secret string)[]byte{p:=append([]byte{40,7,0,0},make([]byte,16)...);p=append(p,44,6,'t','e','s','t');binary.BigEndian.PutUint16(p[2:4],uint16(len(p)));h:=md5.New();h.Write(p);h.Write([]byte(secret));copy(p[4:20],h.Sum(nil));return p}
+ func coaTestReply(p []byte,code byte,secret string)[]byte{b:=[]byte{code,p[1],0,20};h:=md5.New();h.Write(b);h.Write(p[4:20]);h.Write([]byte(secret));return append(b,h.Sum(nil)...)}
+-func TestCoAValidationAndFanout(t *testing.T){const secret="private-coa-secret";req:=coaTestRequest(secret);if !coaRequestValid(req,secret)||coaRequestValid(req,"wrong"){t.Fatal("request authentication")};bad:=append([]byte{},req...);bad[21]=255;if coaRequestValid(bad,secret){t.Fatal("invalid attributes accepted")};targets:=[]coaTarget{};for _,code:=range []byte{42,41}{conn,e:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});if e!=nil{t.Fatal(e)};defer conn.Close();targets=append(targets,coaTarget{"127.0.0.1",secret,conn.LocalAddr().String()});go func(c *net.UDPConn,code byte){b:=make([]byte,4096);n,peer,e:=c.ReadFromUDP(b);if e==nil{c.WriteToUDP(coaTestReply(b[:n],code,secret),peer)}}(conn,code)};reply:=relayCoA(req,targets);if len(reply)<20||reply[0]!=41||!coaResponseValid(reply,req,secret){t.Fatal("correct backend ACK not selected")}}
+-func TestCoAListenerRejectsSourceAndCachesACK(t *testing.T){const secret="private-coa-secret";backend,_:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});defer backend.Close();conn,_:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});defer conn.Close();l:=&coaListener{conn:conn,targets:[]coaTarget{{"127.0.0.2",secret,backend.LocalAddr().String()}},cache:map[[32]byte]coaCached{},slots:make(chan struct{},2)};go l.serve();client,_:=net.DialUDP("udp4",nil,conn.LocalAddr().(*net.UDPAddr));defer client.Close();req:=coaTestRequest(secret);client.SetDeadline(time.Now().Add(100*time.Millisecond));client.Write(req);b:=make([]byte,100);if _,e:=client.Read(b);e==nil{t.Fatal("wrong source accepted")};l.mu.Lock();l.targets[0].Source="127.0.0.1";l.mu.Unlock();go func(){buf:=make([]byte,4096);n,peer,e:=backend.ReadFromUDP(buf);if e==nil{backend.WriteToUDP(coaTestReply(buf[:n],41,secret),peer);backend.Close()}}();client.SetDeadline(time.Now().Add(2*time.Second));client.Write(req);n,e:=client.Read(b);if e!=nil||!coaResponseValid(b[:n],req,secret){t.Fatal("ACK missing",e)};client.Write(req);n,e=client.Read(b);if e!=nil||!coaResponseValid(b[:n],req,secret){t.Fatal("cached ACK missing",e)}}
++func TestCoAValidationAndFanout(t *testing.T){const secret="private-coa-secret";req:=coaTestRequest(secret);if !coaRequestValid(req,secret)||coaRequestValid(req,"wrong"){t.Fatal("request authentication")};bad:=append([]byte{},req...);bad[21]=255;if coaRequestValid(bad,secret){t.Fatal("invalid attributes accepted")};targets:=[]coaTarget{};for _,code:=range []byte{42,41}{conn,e:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});if e!=nil{t.Fatal(e)};defer conn.Close();targets=append(targets,coaTarget{"127.0.0.1",secret,conn.LocalAddr().String(),0});go func(c *net.UDPConn,code byte){b:=make([]byte,4096);n,peer,e:=c.ReadFromUDP(b);if e==nil{c.WriteToUDP(coaTestReply(b[:n],code,secret),peer)}}(conn,code)};reply:=relayCoA(req,targets);if len(reply)<20||reply[0]!=41||!coaResponseValid(reply,req,secret){t.Fatal("correct backend ACK not selected")}}
++func TestCoAListenerRejectsSourceAndCachesACK(t *testing.T){const secret="private-coa-secret";backend,_:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});defer backend.Close();conn,_:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});defer conn.Close();l:=&coaListener{conn:conn,targets:[]coaTarget{{"127.0.0.2",secret,backend.LocalAddr().String(),0}},cache:map[[32]byte]coaCached{},slots:make(chan struct{},2)};go l.serve();client,_:=net.DialUDP("udp4",nil,conn.LocalAddr().(*net.UDPAddr));defer client.Close();req:=coaTestRequest(secret);client.SetDeadline(time.Now().Add(100*time.Millisecond));client.Write(req);b:=make([]byte,100);if _,e:=client.Read(b);e==nil{t.Fatal("wrong source accepted")};l.mu.Lock();l.targets[0].Source="127.0.0.1";l.mu.Unlock();go func(){buf:=make([]byte,4096);n,peer,e:=backend.ReadFromUDP(buf);if e==nil{backend.WriteToUDP(coaTestReply(buf[:n],41,secret),peer);backend.Close()}}();client.SetDeadline(time.Now().Add(2*time.Second));client.Write(req);n,e:=client.Read(b);if e!=nil||!coaResponseValid(b[:n],req,secret){t.Fatal("ACK missing",e)};client.Write(req);n,e=client.Read(b);if e!=nil||!coaResponseValid(b[:n],req,secret){t.Fatal("cached ACK missing",e)}}
+--- a/config_agent.go
++++ b/config_agent.go
+@@ -24,4 +24,6 @@
+ 
+ type configAgent struct {
++	sequentialTestExecutable func()(string,error)
++	sequentialTestProbe func(context.Context,sequentialProxyConfig,[]int)error
+ 	clientFirewallReview       *ClientFirewallReview
+ 	asnRefresh                 *asnRefreshManager
+--- a/main.go
++++ b/main.go
+@@ -646,4 +646,16 @@
+ 		return
+ 	}
++	if len(os.Args) == 3 && os.Args[1] == "--radius-sequential-proxy" {
++		if e := runSequentialRadius(os.Args[2]); e != nil {
++			log.Print("RADIUS proxy stopped")
++			os.Exit(1)
++		}
++		return
++	}
++	if len(os.Args) == 2 && os.Args[1] == "--radius-sequential-disarm" {
++		if e:=disarmSequentialRadius(configState);e!=nil{log.Print(e);os.Exit(1)}
++		fmt.Println("New backup authentication disabled; existing session ownership and accounting remain active.")
++		return
++	}
+ 	if len(os.Args) == 2 && os.Args[1] == "--coa-relay" {
+ 		runCoARelay()
+--- a/ppp_nas_reload.go
++++ b/ppp_nas_reload.go
+@@ -22,5 +22,5 @@
+ const nasReloadModuleSHA = "eb40f2c91d3b5b2e88eaa876ef608bd9727e3d38fa43952c6e6b8fa235e64063"
+ type nasReloadServer struct { ID int; Before, After, Process string; Mode uint32 }
+-type nasReloadPlan struct { Servers []nasReloadServer; CoARelay bool }
++type nasReloadPlan struct { Servers []nasReloadServer; CoARelay bool; Sequential *sequentialActivation }
+ var nasReloadKeys = []string{"nas-identifier", "nas-ip-address", "bind", "server", "timeout", "max-try"}
+ 
+@@ -28,4 +28,5 @@
+  if o.AuthMode!="radius" { return "",errors.New("NAS reload requires the existing RADIUS authentication mode; authentication-module changes need separate server activation") }
+  values:=readINIValues(before)
++ if values["dashboard-radius.sequential"]=="1" {return "",errors.New("Sequential RADIUS owner routing is active; direct NAS reload would bypass session accounting ownership. Use its guarded migration controls; no restart was attempted")}
+  if !strings.Contains(before,"/opt/isp-dashboard/accel-modules/libradius-dashboard.so\n") || values["dashboard-radius.shared"]!="1" {return "",errors.New("This server is not using the shared RADIUS module; no restart was attempted")}
+  old:=radiusServerEntries(before)
+@@ -68,5 +69,5 @@
+ func(a *configAgent)reviewNASReload(caller string)(*PPPSharedReview,error){
+  if _,e:=os.Stat(filepath.Join(a.state,"nas-reload-pending.json"));!os.IsNotExist(e){return nil,errors.New("Inspect the incomplete NAS reload transaction before reviewing again")}
+- o:=a.commonPPPOptions();if f:=validatePPPOptions(o,true);len(f)>0{return nil,f}
++ o:=a.commonPPPOptions();if o.RadiusRejectFallback{return a.reviewSequentialNAS(caller)};if commit,e:=readSequentialCommit(a.state);e!=nil{return nil,e}else if commit!=nil{return nil,errors.New("Sequential RADIUS owner routing is active; drain or migrate its sessions before returning to native mode")};if f:=validatePPPOptions(o,true);len(f)>0{return nil,f}
+  if o.AcctOn{return nil,errors.New("Accounting-On/Off must stay disabled for the shared NAS")}
+  b,e:=os.ReadFile(a.engine.path("/opt/isp-dashboard/accel-modules/libradius-dashboard.so"));if e!=nil{return nil,errors.New("Cannot inspect the installed RADIUS module")};sum:=sha256.Sum256(b);if hex.EncodeToString(sum[:])!=nasReloadModuleSHA{return nil,errors.New("Installed RADIUS module has not been qualified for safe NAS reload; no restart was attempted")}
+@@ -93,4 +94,5 @@
+ func(a *configAgent)applyNASReload(p *PPPSharedReview)(retErr error){
+  if p.NAS==nil{return errors.New("Missing NAS reload review")}
++ if p.NAS.Sequential!=nil{return a.applySequentialNAS(p)}
+  fresh,e:=a.reviewNASReload(p.Caller);if e!=nil{return e};if !reflect.DeepEqual(fresh.NAS,p.NAS){return errors.New("NAS configuration or process changed; review again")}
+  backup:=filepath.Join(a.state,"backups",fmt.Sprintf("nas-reload-%d",time.Now().UnixNano()));data,e:=json.Marshal(p);if e!=nil{return e};if e=atomicFile(filepath.Join(backup,"review.json"),data,0600);e!=nil{return e}
+--- a/ppp_options.go
++++ b/ppp_options.go
+@@ -20,4 +20,5 @@
+  RadiusBackups []PPPRadiusBackup `json:"radius_backups,omitempty"`
+  RadiusReplicasReady bool `json:"radius_replicas_ready"`
++ RadiusRejectFallback bool `json:"radius_reject_fallback"`
+  NASIP string `json:"nas_ip"`
+  NASID string `json:"nas_id"`
+@@ -48,5 +49,5 @@
+ func radiusSecretValid(s string)bool{if len(s)<8||len(s)>128{return false};for _,r:=range s{if r<33||r>126||strings.ContainsRune(",;#\\\"",r){return false}};return true}
+ func validatePPPOptions(o PPPOptions,complete bool)FieldErrors{
+- e:=FieldErrors{};validateRadiusBackups(o,e);if complete&&o.AuthMode=="radius"&&len(radiusBackupHosts(o))>0&&!o.RadiusReplicasReady{e["radius_replicas_ready"]="Confirm replica credentials, policies, quota state and single-active automatic CoA control before activating backups"};if o.AuthMode!="local"&&o.AuthMode!="radius"{e["auth_mode"]="Choose Local users or RADIUS"}
++ e:=FieldErrors{};validateRadiusBackups(o,e);if complete&&o.AuthMode=="radius"&&len(radiusBackupHosts(o))>0&&!o.RadiusRejectFallback&&!o.RadiusReplicasReady{e["radius_replicas_ready"]="Confirm replica credentials, policies, quota state and single-active automatic CoA control before activating backups"};if o.AuthMode!="local"&&o.AuthMode!="radius"{e["auth_mode"]="Choose Local users or RADIUS"}
+  for k,v:=range map[string]string{"radius_host":o.RadiusHost,"nas_ip":o.NASIP}{if v!=""{ip,err:=netip.ParseAddr(v);if err!=nil||!ip.Is4()||!ip.IsGlobalUnicast(){e[k]="Enter a unicast IPv4 address"}}else if complete&&o.AuthMode=="radius"{e[k]="Required for RADIUS activation"}}
+  if o.NASID!=""&&!regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,64}$`).MatchString(o.NASID){e["nas_id"]="Use 1–64 letters, digits, dots, dashes, underscores or colons"};if complete&&o.AuthMode=="radius"&&o.NASID==""{e["nas_id"]="Enter a unique NAS identifier"}
+--- a/ppp_options.ts
++++ b/ppp_options.ts
+@@ -1,3 +1,3 @@
+-type PPPOptions={radius_backups?:{host:string;enabled:boolean}[];radius_replicas_ready?:boolean;radius_pools?:boolean;auth_mode:string;radius_host:string;nas_ip:string;nas_id:string;auth_port:number;acct_port:number;secret?:string;has_secret?:boolean;timeout:number;retries:number;single_session:string;ignore_case:boolean;max_sessions:number;echo_interval:number;echo_timeout:number;interim:number;jitter:number;acct_timeout:number;acct_on:boolean;coa:boolean;coa_port:number;coa_secret?:string;has_coa_secret?:boolean;verbose:boolean};
++type PPPOptions={radius_backups?:{host:string;enabled:boolean}[];radius_replicas_ready?:boolean;radius_reject_fallback?:boolean;radius_pools?:boolean;auth_mode:string;radius_host:string;nas_ip:string;nas_id:string;auth_port:number;acct_port:number;secret?:string;has_secret?:boolean;timeout:number;retries:number;single_session:string;ignore_case:boolean;max_sessions:number;echo_interval:number;echo_timeout:number;interim:number;jitter:number;acct_timeout:number;acct_on:boolean;coa:boolean;coa_port:number;coa_secret?:string;has_coa_secret?:boolean;verbose:boolean};
+ const pppSettingTabs=['connection','sessions','keepalive','accounting','coa','diagnostics'];
+ type PPPOptionField={key:keyof PPPOptions;label:string;help:string;type?:string;choices?:[string,string][];min?:number;max?:number};
+@@ -7,5 +7,5 @@
+  {key:'radius_pools',label:'Use RADIUS service pools',type:'checkbox',help:'Framed-Pool matches an IP pool name exactly. A fixed RADIUS IP takes priority. Unknown pools refuse login; missing attributes use the shared remote pool.'},
+  {key:'radius_host',label:'Primary RADIUS IP',help:'Preferred replica. Backup RADIUS servers are configured below; all use the shared ports and secrets.'},{key:'nas_ip',label:'NAS / source IP',help:'Must be assigned to this host and match the RADIUS NAS entry. All server profiles use this NAS address.'},{key:'nas_id',label:'NAS identifier',help:'One NAS identifier is shared by all profiles.'},
+- {key:'secret',label:'NAS shared secret',type:'password',help:'Leave blank to keep a stored secret. This is not the web-admin password.'},{key:'auth_port',label:'Authentication port',type:'number',min:1024,max:65535,help:'Usually UDP 1812.'},{key:'acct_port',label:'Accounting port',type:'number',min:1024,max:65535,help:'Usually UDP 1813.'},{key:'timeout',label:'Request timeout (seconds)',type:'number',min:1,max:30,help:'Recommended: 3.'},{key:'retries',label:'Request attempts',type:'number',min:1,max:10,help:'Recommended: 3.'},{key:'radius_replicas_ready',label:'Replica readiness confirmed',type:'checkbox',help:'Manual confirmation: replicas have synchronized users/passwords, policies and quota state, and only one automatic CoA controller is active. Adding addresses does not provide database or NetFlow replication.'}]},
++ {key:'secret',label:'NAS shared secret',type:'password',help:'Leave blank to keep a stored secret. This is not the web-admin password.'},{key:'auth_port',label:'Authentication port',type:'number',min:1024,max:65535,help:'Usually UDP 1812.'},{key:'acct_port',label:'Accounting port',type:'number',min:1024,max:65535,help:'Usually UDP 1813.'},{key:'timeout',label:'Request timeout (seconds)',type:'number',min:1,max:30,help:'Recommended: 3.'},{key:'retries',label:'Request attempts',type:'number',min:1,max:10,help:'Recommended: 3.'},{key:'radius_reject_fallback',label:'Try backup after any rejection or timeout',type:'checkbox',help:'Sequential mode: the backup may accept an account rejected for expiry, suspension or password mismatch on the primary. Accounting and CoA stay with its accepting server. This does not replicate quota databases or NetFlow. Activation starts a separate pinned proxy and refreshes only the CoA relay; PPPoE is reloaded without restarts.'},{key:'radius_replicas_ready',label:'Replica readiness confirmed',type:'checkbox',help:'Manual confirmation: replicas have synchronized users/passwords, policies and quota state, and only one automatic CoA controller is active. Adding addresses does not provide database or NetFlow replication.'}]},
+  {key:'sessions',title:'Session limits',intro:'Accel enforces one session per username within this process. Set the RADIUS simultaneous-use policy to 1 across all NAS devices.',fields:[
+  {key:'single_session',label:'Second login',choices:[['deny','Reject second login'],['replace','Replace old session']],help:'Reject keeps the first session connected. Replace disconnects the old session after authorization; RADIUS may still reject it.'},{key:'ignore_case',label:'Ignore username letter case',type:'checkbox',help:'Enable only if RADIUS also treats usernames without letter case.'},{key:'max_sessions',label:'Maximum sessions',type:'number',min:1,max:8192,help:'Limit per server process. Total capacity across all servers is limited by the shared pool pair.'}]},
+--- a/ppp_radius_backups.ts
++++ b/ppp_radius_backups.ts
+@@ -3,5 +3,5 @@
+ const radiusBackupBox=document.createElement('section');
+ radiusBackupBox.className='panel';
+-radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. All replicas need matching users, usable passwords, policies and quota state. A healthy server’s rejection is final. Adding a backup does not copy databases or change NetFlow destinations. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
++radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. Adding a backup does not copy databases or change NetFlow destinations. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
+ byId('pppoe-connection-view').append(radiusBackupBox);
+ const radiusBackupDialog=document.createElement('dialog');
+@@ -14,5 +14,5 @@
+ function setRadiusBackupBusy(busy:boolean){radiusBackupBusy=busy;renderRadiusBackups();if(busy&&radiusBackupDialog.open)radiusBackupDialog.close()}
+ function renderRadiusBackups(){
+- const rows=byId('radius-backup-rows');rows.replaceChildren();
++ const rows=byId('radius-backup-rows');rows.replaceChildren();const sequential=(pppOptionField('radius_reject_fallback') as HTMLInputElement).checked;const readyLabel=pppOptionField('radius_replicas_ready').closest('label');if(readyLabel)readyLabel.hidden=sequential;
+  (byId('radius-backup-add') as HTMLButtonElement).disabled=radiusBackupBusy||radiusBackupDraft.length>=7;
+  for(const [index,b] of radiusBackupDraft.entries()){
+@@ -23,5 +23,5 @@
+  }
+  if(!radiusBackupDraft.length){const row=document.createElement('tr'),cell=text('td','No backup configured. Current primary remains unchanged.');cell.setAttribute('colspan','3');row.append(cell);rows.append(row)}
+- put('radius-backup-status',radiusBackupDraft.filter(b=>b.enabled).length+' enabled backup(s) in draft. Shared credentials and ports apply to every replica.');
++ put('radius-backup-status',radiusBackupDraft.filter(b=>b.enabled).length+' enabled backup(s) in draft. '+(sequential?'Sequential: primary first, then backup after any rejection or timeout.':'Outage failover: a healthy rejection is final.')+' Shared credentials and ports apply to every server.');
+ }
+ function openRadiusBackup(index:number){
+@@ -49,2 +49,4 @@
+ for(const key of ['radius_host','auth_port','acct_port','secret','nas_ip','nas_id','coa_secret','coa_port'])pppOptionField(key).addEventListener('input',()=>{(pppOptionField('radius_replicas_ready') as HTMLInputElement).checked=false});
+ byId('pppoe-options-recommended').addEventListener('click',()=>{(pppOptionField('radius_replicas_ready') as HTMLInputElement).checked=false});
++
++pppOptionField('radius_reject_fallback').addEventListener('input',()=>{(pppOptionField('radius_replicas_ready') as HTMLInputElement).checked=false;renderRadiusBackups()});
+--- a/ppp_radius_servers.go
++++ b/ppp_radius_servers.go
+@@ -46,4 +46,5 @@
+  out:=line(o.RadiusHost)
+  backups:=radiusBackupHosts(o)
++ if o.RadiusRejectFallback {backups=nil}
+  if len(backups)>0 {out+=",fail-timeout=10,max-fail=2"}
+  for _,host:=range backups {out+="\n"+line(host)+",fail-timeout=10,max-fail=2,backup"}
+--- a/ppp_shared_apply.go
++++ b/ppp_shared_apply.go
+@@ -4,5 +4,5 @@
+ type PPPSharedReview struct{NAS *nasReloadPlan;Token string;Expires time.Time;Caller string;Revision,PoolRevision int64;Plans []*PPPReview}
+ func(a *configAgent)reviewSharedPPP(caller string)(*PPPSharedReview,error){p:=&PPPSharedReview{Caller:caller,Revision:a.ppp.Revision,PoolRevision:a.ipPools.Revision,Expires:time.Now().Add(5*time.Minute)};a.sharedReviewing=true;defer func(){a.sharedReviewing=false}();for _,s:=range a.ppp.Servers{if s.Applied==0||s.Disabled{continue};plan,e:=a.reviewPPP(s.ID,caller);if e!=nil{return nil,fmt.Errorf("%s: %w",s.Name,e)};p.Plans=append(p.Plans,plan)};if len(p.Plans)==0{return nil,errors.New("No enabled, previously activated servers. Use Review on a server row to activate it first.")};token:=make([]byte,32);if _,e:=rand.Read(token);e!=nil{return nil,e};p.Token=hex.EncodeToString(token);return p,nil}
+-func(a *configAgent)previewSharedPPP(w http.ResponseWriter,r *http.Request){var in struct{Scope string `json:"scope"`};if decodeConfig(w,r,&in)!=nil||in.Scope!="nas"{responseJSON(w,422,map[string]string{"error":"Shared activation requires an explicit NAS reload review. Review other server changes separately."});return};p,e:=a.reviewNASReload(r.Header.Get("X-Config-Caller"));if e!=nil{body:=map[string]any{"error":e.Error()};var f FieldErrors;if errors.As(e,&f){body["fields"]=f};responseJSON(w,422,body);return};a.sharedPending=p;configs:=[]string{};changes:=[]string{"Reload NAS/RADIUS connection fields only. PPPoE processes are not stopped or restarted; connected sessions stay established.","Apply NAS identifier, NAS/source IP, RADIUS host/ports and request timeout/retries. Pools, DNS, service names, threads, PADI, session policies and all other pending edits stay unchanged.","Existing sessions keep their original NAS identity in interim accounting; new sessions use the new identity. Keep the old NAS address and registration available until those sessions end naturally.","Verify the new RADIUS registration and reachability before applying. A reload acknowledgement does not prove authentication, accounting or quota support on the destination RADIUS server.","Unsupported shared-secret, CoA enable/port/secret or module changes are rejected without a restart. Rollback restores files and reloads only."};if p.NAS.CoARelay{changes=append(changes,"Refresh only the shared CoA relay to load multi-server source handling. PPPoE processes and subscriber rates stay unchanged.")};for _,v:=range p.Plans{public:=publicPPPReview(v);configs=append(configs,"# "+v.Server.Name+"\n"+public["config"].(string));changes=append(changes,fmt.Sprintf("Reload NAS connection for %s on %s using %s authentication",v.Server.Name,v.Server.Interface,optionsFor(v.Server).AuthMode))};responseJSON(w,200,map[string]any{"mode":"nas-reload","token":p.Token,"expires":p.Expires,"changes":changes,"config":strings.Join(configs,"\n\n")})}
++func(a *configAgent)previewSharedPPP(w http.ResponseWriter,r *http.Request){var in struct{Scope string `json:"scope"`};if decodeConfig(w,r,&in)!=nil||in.Scope!="nas"{responseJSON(w,422,map[string]string{"error":"Shared activation requires an explicit NAS reload review. Review other server changes separately."});return};p,e:=a.reviewNASReload(r.Header.Get("X-Config-Caller"));if e!=nil{body:=map[string]any{"error":e.Error()};var f FieldErrors;if errors.As(e,&f){body["fields"]=f};responseJSON(w,422,body);return};a.sharedPending=p;configs:=[]string{};changes:=[]string{"Reload NAS/RADIUS connection fields only. PPPoE processes are not stopped or restarted; connected sessions stay established.","Apply NAS identifier, NAS/source IP, RADIUS host/ports and request timeout/retries. Pools, DNS, service names, threads, PADI, session policies and all other pending edits stay unchanged.","Existing sessions keep their original NAS identity in interim accounting; new sessions use the new identity. Keep the old NAS address and registration available until those sessions end naturally.","Verify the new RADIUS registration and reachability before applying. A reload acknowledgement does not prove authentication, accounting or quota support on the destination RADIUS server.","Unsupported shared-secret, CoA enable/port/secret or module changes are rejected without a restart. Rollback restores files and reloads only."};if p.NAS.Sequential!=nil{changes=[]string{"Start a separate version-pinned sequential RADIUS proxy, seed verified legacy sessions and reload only RADIUS connection fields. No PPPoE process restart, disconnect or manual rate update.","Try the primary first for each new login, then each enabled backup after any Access-Reject or bounded timeout. A disabled, expired or wrong-password primary account can be accepted by a backup.","Accounting and CoA/Disconnect follow the accepting server. Existing users remain owned by the current primary and retain addresses and rates.","Refresh only the shared CoA relay and add its Unix-socket permission. NetFlow, database/password/quota replication and RADIUS policies are unchanged.","Before commit, failures use reload-only rollback. After commit, emergency recovery disarms new fallback but keeps owner routing; do not bypass the proxy while backup-owned sessions exist.","Emergency command: /opt/isp-dashboard/isp-dashboard --radius-sequential-disarm. Future upstream/identity changes require a separately qualified owner-preserving migration."}};if p.NAS.CoARelay{changes=append(changes,"Refresh only the shared CoA relay to load multi-server source handling. PPPoE processes and subscriber rates stay unchanged.")};for _,v:=range p.Plans{public:=publicPPPReview(v);configs=append(configs,"# "+v.Server.Name+"\n"+public["config"].(string));changes=append(changes,fmt.Sprintf("Reload NAS connection for %s on %s using %s authentication",v.Server.Name,v.Server.Interface,optionsFor(v.Server).AuthMode))};responseJSON(w,200,map[string]any{"mode":"nas-reload","token":p.Token,"expires":p.Expires,"changes":changes,"config":strings.Join(configs,"\n\n")})}
+ func(a *configAgent)applySharedPPPRequest(w http.ResponseWriter,r *http.Request){
+  var in struct{Token string `json:"token"`;Confirm bool `json:"confirm"`}
+--- a/pppoe_manage.go
++++ b/pppoe_manage.go
+@@ -217,4 +217,7 @@
+ 	}
+ 	cfg = burstCfg
++	var sequentialErr error
++	cfg,sequentialErr=withSequentialServer(cfg,s,stateRoot)
++	if sequentialErr!=nil{return "",sequentialErr}
+ 	if s.ShaperManaged {
+ 		if o.AuthMode != "radius" {
+--- a/radius_log.go
++++ b/radius_log.go
+@@ -10,5 +10,5 @@
+  for _,s:=range servers {if s.Applied==0 {continue};f,e:=os.Open(a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf",s.ID)));if e!=nil{return nil,errors.New("Cannot read an activated PPPoE configuration")};b,e:=io.ReadAll(io.LimitReader(f,128<<10));f.Close();if e!=nil||len(b)>=128<<10{return nil,errors.New("Cannot read a complete activated PPPoE configuration")};section:="";nas:="";entries:=[]string{}
+  for _,line:=range strings.Split(string(b),"\n"){line=strings.TrimSpace(line);if strings.HasPrefix(line,"["){section=line;continue};if section!="[radius]"{continue};if strings.HasPrefix(line,"nas-ip-address="){nas=strings.TrimSpace(strings.TrimPrefix(line,"nas-ip-address="))};if strings.HasPrefix(line,"server="){entries=append(entries,strings.TrimPrefix(line,"server="))}}
+- ip,e:=netip.ParseAddr(nas);if e!=nil||!ip.Is4(){continue}
++ sequential,e:=sequentialLogEntries(string(b));if e!=nil{return nil,e};if sequential!=nil{entries=sequential};ip,e:=netip.ParseAddr(nas);if e!=nil||!ip.Is4(){continue}
+  for _,entry:=range entries {parts:=strings.Split(entry,",");if len(parts)<2{continue};server,e:=netip.ParseAddr(strings.TrimSpace(parts[0]));if e!=nil||!server.Is4(){return nil,errors.New("Live RADIUS Log currently requires numeric IPv4 RADIUS endpoints")};endpoint:=radiusLogEndpoint{NAS:ip.String(),Server:server.String(),Auth:1812,Acct:1813};for _,part:=range parts[2:]{k,v,ok:=strings.Cut(strings.TrimSpace(part),"=");if !ok{continue};n,e:=strconv.Atoi(v);if e!=nil||n<1||n>65535{continue};if k=="auth-port"{endpoint.Auth=n};if k=="acct-port"{endpoint.Acct=n}};found[endpoint]=true}
+  }
+--- /dev/null
++++ b/radius_sequential/proxy.py
+@@ -0,0 +1,736 @@
++"""Local-only sequential RADIUS proxy. No subscriber passwords are persisted.
++
++This component is deliberately separate from the dashboard's HTTP lifetime.
++An independent installer/migration must qualify and arm it before production use.
++"""
++import asyncio
++import base64
++import contextlib
++import errno
++import hashlib
++import hmac
++import fcntl
++import ipaddress
++import json
++import os
++from pathlib import Path
++import secrets
++import socket
++import sqlite3
++import stat
++import struct
++import sys
++import time
++
++MAX_PACKET = 4096
++PREFIX = b'BNGR1.'
++
++
++class Invalid(ValueError):
++    pass
++
++
++def attributes(packet):
++    if not 20 <= len(packet) <= MAX_PACKET or struct.unpack('!H', packet[2:4])[0] != len(packet):
++        raise Invalid('invalid packet length')
++    result, offset = [], 20
++    while offset < len(packet):
++        if offset + 2 > len(packet) or packet[offset + 1] < 2 or offset + packet[offset + 1] > len(packet):
++            raise Invalid('invalid attribute length')
++        result.append((packet[offset], packet[offset + 2:offset + packet[offset + 1]]))
++        offset += packet[offset + 1]
++    return result
++
++
++def values(attrs, kind):
++    return [v for k, v in attrs if k == kind]
++
++
++def one(attrs, kind, required=True):
++    found = values(attrs, kind)
++    if len(found) > 1 or required and (not found or not found[0]):
++        raise Invalid('missing or duplicate identity attribute')
++    return found[0] if found else b''
++
++
++def packed(code, ident, authenticator, attrs):
++    body = b''.join(bytes((k, len(v) + 2)) + v for k, v in attrs)
++    if len(body) + 20 > MAX_PACKET:
++        raise Invalid('packet exceeds maximum')
++    return struct.pack('!BBH', code, ident, len(body) + 20) + authenticator + body
++
++
++def zero_ma(packet):
++    result, offset, count = bytearray(packet), 20, 0
++    for kind, value in attributes(packet):
++        if kind == 80:
++            if len(value) != 16:
++                raise Invalid('invalid Message-Authenticator')
++            result[offset + 2:offset + 18] = bytes(16)
++            count += 1
++        offset += len(value) + 2
++    if count > 1:
++        raise Invalid('duplicate Message-Authenticator')
++    return bytes(result), count
++
++
++def has_valid_ma(packet, secret, request_auth=None, accounting=False):
++    zeroed, count = zero_ma(packet)
++    if not count:
++        return False
++    if accounting:
++        zeroed = zeroed[:4] + bytes(16) + zeroed[20:]
++    elif request_auth is not None:
++        zeroed = zeroed[:4] + request_auth + zeroed[20:]
++    return hmac.compare_digest(one(attributes(packet), 80), hmac.new(secret, zeroed, hashlib.md5).digest())
++
++
++def set_ma(packet, secret, request_auth=None, accounting=False):
++    zeroed, count = zero_ma(packet)
++    if not count:
++        return packet
++    signed = zeroed
++    if accounting:
++        signed = signed[:4] + bytes(16) + signed[20:]
++    elif request_auth is not None:
++        signed = signed[:4] + request_auth + signed[20:]
++    digest = hmac.new(secret, signed, hashlib.md5).digest()
++    attrs = [(k, digest if k == 80 else v) for k, v in attributes(packet)]
++    return packed(packet[0], packet[1], packet[4:20], attrs)
++
++
++def response(request, code, attrs, secret):
++    out = packed(code, request[1], request[4:20], attrs)
++    out = set_ma(out, secret, request_auth=request[4:20])
++    digest = hashlib.md5(out[:4] + request[4:20] + out[20:] + secret).digest()
++    return out[:4] + digest + out[20:]
++
++
++def valid_response(reply, request, secret):
++    try:
++        attributes(reply)
++        expected = (2, 3, 11) if request[0] == 1 else (5,) if request[0] == 4 else (2, 5) if request[0] == 12 else ()
++        if reply[0] not in expected or reply[1] != request[1]:
++            return False
++        digest = hashlib.md5(reply[:4] + request[4:20] + reply[20:] + secret).digest()
++        if not hmac.compare_digest(reply[4:20], digest):
++            return False
++        reply_ma = values(attributes(reply), 80)
++        if values(attributes(request), 80) and not reply_ma:
++            return False
++        return not reply_ma or has_valid_ma(reply, secret, request_auth=request[4:20])
++    except (Invalid, IndexError):
++        return False
++
++
++def accounting_packet(request, attrs, secret):
++    if values(attrs, 79) or values(attrs, 80):
++        raise Invalid('EAP/Message-Authenticator is unsupported in Accounting-Request')
++    out = packed(4, request[1], bytes(16), attrs)
++    return out[:4] + hashlib.md5(out + secret).digest() + out[20:]
++
++
++def validate_request(packet, secret):
++    attrs = attributes(packet)
++    if packet[0] not in (1, 4):
++        raise Invalid('unsupported request')
++    if packet[0] == 4:
++        if values(attrs, 79) or values(attrs, 80):
++            raise Invalid('EAP/Message-Authenticator is unsupported in Accounting-Request')
++        digest = hashlib.md5(packet[:4] + bytes(16) + packet[20:] + secret).digest()
++        if not hmac.compare_digest(digest, packet[4:20]):
++            raise Invalid('invalid accounting signature')
++    if values(attrs, 80) and not has_valid_ma(packet, secret, accounting=packet[0] == 4):
++        raise Invalid('invalid Message-Authenticator')
++    # EAP and Microsoft CHAP are not silently treated as PAP/CHAP.
++    if packet[0] == 1 and (values(attrs, 79) or not (values(attrs, 2) or values(attrs, 3))):
++        raise Invalid('this mode supports PAP and CHAP only')
++    one(attrs, 1)
++    return attrs
++
++
++def validate_config(c):
++    if c.get('schema') != 1 or not 1 <= len(c.get('upstreams', [])) <= 8:
++        raise Invalid('invalid proxy schema or upstream count')
++    nas = ipaddress.IPv4Address(c['nas_ip'])
++    if nas.is_multicast or nas.is_unspecified or len(c['nas_id'].encode()) not in range(1, 65):
++        raise Invalid('invalid NAS identity')
++    if not isinstance(c['secret'], str) or not 8 <= len(c['secret'].encode('ascii')) <= 128:
++        raise Invalid('invalid shared secret')
++    hosts = set()
++    for upstream in c['upstreams']:
++        host = str(ipaddress.IPv4Address(upstream['host']))
++        if ipaddress.ip_address(host).is_multicast or host == '0.0.0.0' or host == str(nas) or host in hosts:
++            raise Invalid('invalid or duplicate upstream')
++        hosts.add(host)
++        if any(not isinstance(upstream[k], int) or not 1024 <= upstream[k] <= 65535 for k in ('auth_port', 'acct_port')):
++            raise Invalid('invalid upstream port')
++    listeners = c.get('listeners', [])
++    if not 1 <= len(listeners) <= 128:
++        raise Invalid('invalid listener count')
++    ports, servers = set(), set()
++    for row in listeners:
++        if not isinstance(row['server'], int) or not 1 <= row['server'] <= 128 or row['server'] in servers:
++            raise Invalid('invalid server identity')
++        servers.add(row['server'])
++        for name in ('auth_port', 'acct_port'):
++            port = row[name]
++            if not isinstance(port, int) or not 1024 <= port <= 65535 or port in ports:
++                raise Invalid('invalid or duplicate listener port')
++            ports.add(port)
++    if not isinstance(c.get('timeout_ms'), int) or not 50 <= c['timeout_ms'] <= 5000:
++        raise Invalid('invalid request timeout')
++    if not isinstance(c.get('attempts'), int) or not 1 <= c['attempts'] <= 3:
++        raise Invalid('invalid request attempts')
++    if c['timeout_ms'] * c['attempts'] * len(c['upstreams']) > 24000:
++        raise Invalid('upstream request budget exceeds 24 seconds')
++    if not Path(c['state_dir']).is_absolute():
++        raise Invalid('state directory must be absolute')
++    for key, proof in c.get('legacy', {}).items():
++        if str(int(key)) != key or int(key) not in servers or not isinstance(proof['pid'], int) or proof['pid'] <= 1:
++            raise Invalid('invalid legacy process identity')
++        if not str(proof['start']).isdigit() or not isinstance(proof['until'], int) or proof['until'] > time.time() + 900:
++            raise Invalid('invalid legacy migration window')
++    return c
++
++
++class Store:
++    """Only routing metadata is durable. Failed commits cannot authorize users."""
++    def __init__(self, directory):
++        directory = Path(directory)
++        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
++        if directory.is_symlink():
++            raise Invalid('state directory must not be a symlink')
++        os.chmod(directory, 0o700)
++        self.lock = os.open(directory / 'owner.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
++        try:
++            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BaseException:
++            os.close(self.lock)
++            raise
++        self.path = directory / 'owners.sqlite'
++        if self.path.is_symlink():
++            raise Invalid('state database must not be a symlink')
++        existed = self.path.exists() and self.path.stat().st_size > 0
++        self.db = sqlite3.connect(self.path)
++        if existed and (self.db.execute('PRAGMA application_id').fetchone()[0] != 0x424E4752 or
++                        self.db.execute('PRAGMA user_version').fetchone()[0] != 1):
++            self.close()
++            raise Invalid('unrecognized ownership database schema')
++        if not existed:
++            self.db.execute('PRAGMA application_id=1112426322')
++            self.db.execute('PRAGMA user_version=1')
++        os.chmod(self.path, 0o600)
++        self.db.execute('PRAGMA journal_mode=WAL')
++        self.db.execute('PRAGMA synchronous=FULL')
++        self.db.execute('PRAGMA busy_timeout=1000')
++        self.db.executescript('''
++          CREATE TABLE IF NOT EXISTS routes (
++            token BLOB PRIMARY KEY, server INTEGER NOT NULL, owner TEXT NOT NULL,
++            username BLOB NOT NULL, classes TEXT NOT NULL, sid BLOB,
++            ip BLOB NOT NULL DEFAULT X'', nas_ip BLOB, nas_id BLOB, created INTEGER NOT NULL,
++            stopped INTEGER NOT NULL DEFAULT 0);
++          CREATE UNIQUE INDEX IF NOT EXISTS route_sid ON routes(server,sid) WHERE sid IS NOT NULL AND stopped=0;
++          CREATE INDEX IF NOT EXISTS route_lookup ON routes(server,username,ip,stopped);
++          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
++        ''')
++        self.db.commit()
++        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
++        if len(boot) != 36:
++            raise Invalid('cannot verify boot identity')
++        previous = self.db.execute("SELECT value FROM meta WHERE key='boot'").fetchone()
++        with self.db:
++            if previous and previous[0] != boot:
++                # PPP sessions cannot survive an OS reboot. This does not run
++                # merely because a RADIUS server or the proxy restarted.
++                self.db.execute('UPDATE routes SET stopped=? WHERE stopped=0', (int(time.time()),))
++            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('boot',?)", (boot,))
++        self.db.row_factory = sqlite3.Row
++        self.generation = 0
++
++    def close(self):
++        self.db.close()
++        os.close(self.lock)
++
++    def armed(self):
++        row = self.db.execute("SELECT value FROM meta WHERE key='armed'").fetchone()
++        return bool(row and row[0] == 'true')
++
++    def committed(self):
++        # Once a proxy has taken ownership, disarming only disables backup
++        # authentication. Primary accepts still need a durable route.
++        return self.db.execute("SELECT 1 FROM meta WHERE key='committed' AND value='true'").fetchone() is not None
++
++    def arm(self, enabled):
++        if type(enabled) is not bool:
++            raise Invalid('expected boolean')
++        changed = self.armed() != enabled
++        with self.db:
++            if enabled:
++                self.db.execute("INSERT OR REPLACE INTO meta VALUES ('committed','true')")
++            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('armed',?)", (json.dumps(enabled),))
++        if changed:
++            self.generation += 1
++
++    def accept(self, server, owner, user, classes, nas_ip, nas_id):
++        if self.db.execute('SELECT count(*) FROM routes').fetchone()[0] >= 65536:
++            raise Invalid('ownership capacity reached')
++        token = PREFIX + secrets.token_hex(24).encode()
++        encoded = json.dumps([base64.b64encode(v).decode('ascii') for v in classes])
++        with self.db:
++            self.db.execute('INSERT INTO routes(token,server,owner,username,classes,nas_ip,nas_id,created) VALUES (?,?,?,?,?,?,?,?)',
++                            (token, server, owner, user, encoded, nas_ip, nas_id, int(time.time())))
++        return token
++
++    def seed(self, server, owner, user, sid, ip, verified_legacy=False):
++        if self.committed() and not verified_legacy or not user or not sid:
++            raise Invalid('legacy seed requires disarmed proxy and complete identity')
++        existing = self.db.execute('SELECT * FROM routes WHERE server=? AND sid=? AND stopped=0', (server, sid)).fetchone()
++        if existing:
++            if existing['owner'] != owner or existing['username'] != user or existing['ip'] != ip:
++                raise Invalid('legacy session ownership conflict')
++            return
++        with self.db:
++            self.db.execute('INSERT INTO routes(token,server,owner,username,classes,sid,ip,created) VALUES (?,?,?,?,?,?,?,?)',
++                            (secrets.token_bytes(24), server, owner, user, '[]', sid, ip, int(time.time())))
++
++    def accounting(self, server, attrs):
++        user, sid, ip = one(attrs, 1), one(attrs, 44), one(attrs, 8, False)
++        nas_ip, nas_id = one(attrs, 4), one(attrs, 32)
++        if len(nas_ip) != 4 or len(nas_id) > 64:
++            raise Invalid('invalid accounting NAS identity')
++        if len(ip) not in (0, 4):
++            raise Invalid('invalid subscriber address')
++        classes = values(attrs, 25)
++        tokens = [v for v in classes if v.startswith(PREFIX)]
++        row = None
++        if tokens:
++            if len(tokens) != 1 or len(classes) != 1:
++                raise Invalid('ambiguous routing Class')
++            row = self.db.execute('SELECT * FROM routes WHERE token=?', (tokens[0],)).fetchone()
++            if not row:
++                raise Invalid('unknown ownership token')
++        else:
++            matching = self.db.execute('SELECT * FROM routes WHERE server=? AND sid=? AND username=? LIMIT 2', (server, sid, user)).fetchall()
++            if len(matching) > 1:
++                raise Invalid('ambiguous accounting session identity')
++            row = matching[0] if matching else None
++        if not row or row['server'] != server or row['username'] != user or row['sid'] not in (None, sid):
++            raise Invalid('unverified session ownership')
++        if row['ip'] and ip and row['ip'] != ip:
++            raise Invalid('subscriber address changed')
++        if row['nas_ip'] is not None and (row['nas_ip'] != nas_ip or row['nas_id'] != nas_id):
++            raise Invalid('session NAS identity changed')
++        if row['nas_ip'] is None:
++            # Seeded legacy sessions can retain their original NAS attributes
++            # after a supported native reload. Bind them only after signed
++            # accounting matches the independently seeded SID/user/address.
++            with self.db:
++                self.db.execute('UPDATE routes SET nas_ip=?,nas_id=? WHERE token=?', (nas_ip, nas_id, row['token']))
++        if row['sid'] is None:
++            with self.db:
++                self.db.execute('UPDATE routes SET sid=?,ip=? WHERE token=?', (sid, ip, row['token']))
++        elif not row['ip'] and ip:
++            with self.db:
++                self.db.execute('UPDATE routes SET ip=? WHERE token=?', (ip, row['token']))
++        forwarded = list(attrs)
++        if tokens:
++            forwarded = [(k, v) for k, v in attrs if k != 25]
++            forwarded.extend((25, base64.b64decode(v, validate=True)) for v in json.loads(row['classes']))
++        return row, forwarded
++
++    def retire_seed(self, server, user, sid, ip):
++        if self.committed() or not user or not sid or len(ip) != 4:
++            raise Invalid('cannot reconcile a seed outside the migration')
++        with self.db:
++            # Pre-reload legacy rows use 24 random bytes. Never alter a
++            # token-backed login, a different SID binding, or an existing Stop.
++            self.db.execute('UPDATE routes SET stopped=? WHERE server=? AND username=? AND sid=? AND ip=? AND length(token)=24 AND stopped=0',
++                            (int(time.time()), server, user, sid, ip))
++
++    def owner_matches(self, server, owner, attrs):
++        return server > 0 and self.owner_server(owner, attrs) == server
++
++    def owner_server(self, owner, attrs):
++        sid, user, ip = one(attrs, 44, False), one(attrs, 1, False), one(attrs, 8, False)
++        if not any((sid, user, ip)) or ip and len(ip) != 4:
++            return 0
++        # A NAS can have many PPP daemons sharing its CoA endpoint.
++        # Resolve once across them all to reject ambiguous selectors.
++        query, params = 'SELECT owner,server FROM routes WHERE sid IS NOT NULL AND stopped=0', []
++        for name, value in [('sid', sid), ('username', user), ('ip', ip),
++                            ('nas_ip', one(attrs, 4, False)), ('nas_id', one(attrs, 32, False))]:
++            if value:
++                query += ' AND ' + name + '=?'
++                params.append(value)
++        rows = self.db.execute(query + ' LIMIT 2', params).fetchall()
++        return rows[0]['server'] if len(rows) == 1 and rows[0]['owner'] == owner else 0
++
++    def stop(self, token):
++        with self.db:
++            self.db.execute('UPDATE routes SET stopped=? WHERE token=?', (int(time.time()), token))
++
++    def prune(self):
++        # Never expire active ownership because an accounting server is down.
++        with self.db:
++            self.db.execute('DELETE FROM routes WHERE (stopped>0 AND stopped<?) OR (sid IS NULL AND created<?)',
++                            (int(time.time()) - 900, int(time.time()) - 900))
++
++
++class Datagram(asyncio.DatagramProtocol):
++    def __init__(self, proxy, server, accounting):
++        self.proxy, self.server, self.accounting = proxy, server, accounting
++
++    def connection_made(self, transport):
++        self.transport = transport
++
++    def datagram_received(self, packet, peer):
++        # A client must be this host's configured NAS source. This is not a LAN relay.
++        if peer[0] != self.proxy.config['nas_ip'] or len(packet) > MAX_PACKET or self.proxy.pending >= 128:
++            return
++        self.proxy.pending += 1
++        task = asyncio.create_task(self.deliver(packet, peer))
++        self.proxy.tasks.add(task)
++        task.add_done_callback(self.proxy.tasks.discard)
++
++    async def deliver(self, packet, peer):
++        try:
++            reply = await self.proxy.process(self.server, self.accounting, packet)
++            if reply:
++                self.transport.sendto(reply, peer)
++        except (Invalid, OSError, sqlite3.Error, ValueError, KeyError):
++            self.proxy.errors += 1
++        finally:
++            self.proxy.pending -= 1
++
++
++class Proxy:
++    def __init__(self, config):
++        self.config = validate_config(config)
++        self.secret = config['secret'].encode('ascii')
++        self.store = Store(config['state_dir'])
++        self.hosts = {u['host']: u for u in config['upstreams']}
++        self.listeners = {r['server'] for r in config['listeners']}
++        self.transports, self.tasks = [], set()
++        self.pending, self.errors = 0, 0
++        self.cache, self.inflight, self.challenges = {}, {}, {}
++        self.legacy_slots, self.legacy_cache = asyncio.Semaphore(2), {}
++        self.control = None
++
++    def check_nas(self, attrs):
++        if one(attrs, 4) != socket.inet_aton(self.config['nas_ip']) or one(attrs, 32) != self.config['nas_id'].encode():
++            raise Invalid('NAS identity mismatch')
++
++    async def exchange(self, host, packet):
++        upstream = self.hosts[host]
++        port = upstream['auth_port' if packet[0] == 1 else 'acct_port']
++        loop = asyncio.get_running_loop()
++        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++        sock.setblocking(False)
++        try:
++            sock.bind((self.config['nas_ip'], 0))
++            sock.connect((host, port))
++            for _ in range(self.config['attempts']):
++                if packet[0] == 1 and host != next(iter(self.hosts)) and not self.store.armed():
++                    return None
++                await loop.sock_sendall(sock, packet)
++                deadline = loop.time() + self.config['timeout_ms'] / 1000
++                while loop.time() < deadline:
++                    try:
++                        reply = await asyncio.wait_for(loop.sock_recv(sock, MAX_PACKET + 1), deadline - loop.time())
++                    except (TimeoutError, ConnectionRefusedError):
++                        break
++                    if valid_response(reply, packet, self.secret):
++                        return reply
++            return None
++        except OSError as exc:
++            if exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED, errno.ETIMEDOUT):
++                return None
++            raise
++        finally:
++            sock.close()
++
++    async def process(self, server, accounting, packet):
++        if packet and packet[0] == 12:
++            # Local authenticated Status-Server probes never reach a home
++            # server and never create an authentication/ownership record.
++            attrs = attributes(packet)
++            self.check_nas(attrs)
++            if any(values(attrs, kind) for kind in (2, 3, 79)):
++                raise Invalid('Status-Server must not carry authentication credentials')
++            if server not in self.listeners or not has_valid_ma(packet, self.secret):
++                raise Invalid('invalid local Status-Server probe')
++            return response(packet, 5 if accounting else 2, [(80, bytes(16))], self.secret)
++        attrs = validate_request(packet, self.secret)
++        if packet[0] == 1:
++            self.check_nas(attrs)
++        if (packet[0] == 4) != accounting or server not in self.listeners:
++            raise Invalid('wrong listener')
++        generation = self.store.generation if not accounting else 0
++        key = hashlib.sha256(struct.pack('!IQ', server, generation) + packet).digest()
++        now = time.monotonic()
++        if key in self.cache and now - self.cache[key][0] <= 30:
++            return self.cache[key][1]
++        if key in self.inflight:
++            return await asyncio.shield(self.inflight[key])
++        task = asyncio.create_task(self.route(server, attrs, packet, generation))
++        self.inflight[key] = task
++        try:
++            reply = await asyncio.shield(task)
++            if reply:
++                if len(self.cache) >= 4096:
++                    self.cache = {k: v for k, v in self.cache.items() if now - v[0] <= 30}
++                    if len(self.cache) >= 4096:
++                        self.cache.pop(next(iter(self.cache)))
++                self.cache[key] = (time.monotonic(), reply)
++            return reply
++        finally:
++            if task.done():
++                self.inflight.pop(key, None)
++
++    async def route(self, server, attrs, packet, generation):
++        if packet[0] == 4:
++            status_value = one(attrs, 40)
++            if status_value not in (struct.pack('!I', 1), struct.pack('!I', 2), struct.pack('!I', 3)):
++                raise Invalid('Accounting-On/Off is unsupported for shared NAS identity')
++            try:
++                row, forwarded = self.store.accounting(server, attrs)
++            except Invalid:
++                if not await self.verify_legacy(server, attrs):
++                    raise
++                row, forwarded = self.store.accounting(server, attrs)
++            sent = accounting_packet(packet, forwarded, self.secret)
++            if status_value == struct.pack('!I', 2):
++                # The signed NAS Stop ends local ownership even if its home
++                # server is unavailable. Keep the route tombstone for retries.
++                self.store.stop(row['token'])
++            reply = await self.exchange(row['owner'], sent)
++            if not reply:
++                return None
++            return response(packet, 5, attributes(reply), self.secret)
++        user, state = one(attrs, 1), one(attrs, 24, False)
++        hosts = list(self.hosts) if self.store.armed() else list(self.hosts)[:1]
++        if state:
++            challenge = self.challenges.get((server, user, state))
++            if not challenge or challenge[1] < time.monotonic() or challenge[2] != generation:
++                raise Invalid('unknown or expired challenge; cannot switch servers')
++            hosts = [challenge[0]]
++        last_reject = None
++        for host in hosts:
++            backup = host != next(iter(self.hosts))
++            if backup and (generation != self.store.generation or not self.store.armed()):
++                return last_reject
++            # Add Message-Authenticator even when the local native NAS omitted it.
++            # Upstreams that cannot return a valid MA must not authenticate through
++            # this mode (including PAP); a response MD5 alone is insufficient here.
++            sent = packet
++            if not values(attrs, 80):
++                sent = set_ma(packed(1, packet[1], packet[4:20], attrs + [(80, bytes(16))]), self.secret)
++            reply = await self.exchange(host, sent)
++            if backup and (generation != self.store.generation or not self.store.armed()):
++                return last_reject
++            if reply is None:
++                continue
++            if reply[0] == 3:
++                last_reject = reply
++                if state:
++                    break
++                continue
++            returned = attributes(reply)
++            if reply[0] == 11:
++                challenge_state = one(returned, 24)
++                if len(self.challenges) >= 4096:
++                    self.challenges = {k: v for k, v in self.challenges.items() if v[1] > time.monotonic()}
++                    if len(self.challenges) >= 4096:
++                        raise Invalid('challenge capacity reached')
++                challenge_key = (server, user, challenge_state)
++                prior = self.challenges.get(challenge_key)
++                if prior and prior[0] != host and prior[1] > time.monotonic():
++                    raise Invalid('ambiguous challenge origin')
++                self.challenges[challenge_key] = (host, time.monotonic() + 120, generation)
++                return reply
++            if not self.store.committed():
++                # Before commit, preserve the primary's original Class exactly.
++                # A reload-only rollback must not leak routing tokens upstream.
++                return reply
++            token = self.store.accept(server, host, user, values(returned, 25), one(attrs, 4), one(attrs, 32))
++            result = [(k, v) for k, v in returned if k != 25] + [(25, token)]
++            if state:
++                self.challenges.pop((server, user, state), None)
++            return response(packet, 2, result, self.secret)
++        # A timeout must stay a timeout, not become a fabricated authorization.
++        return last_reject
++
++    def legacy_process_matches(self, server, proof):
++        try:
++            proc = Path('/proc') / str(proof['pid'])
++            start = (proc / 'stat').read_text().rsplit(')', 1)[1].split()[19]
++            args = (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
++            return start == str(proof['start']) and args == [b'/opt/accel-ppp/1.15.0/sbin/accel-pppd', b'-c',
++                   f'/etc/accel-ppp/servers/{server}/accel-ppp.conf'.encode()]
++        except (OSError, IndexError):
++            return False
++
++    async def verify_legacy(self, server, attrs):
++        """Cover old authentication in flight at cutover without guessing owner."""
++        proof = self.config.get('legacy', {}).get(str(server))
++        if not proof or time.time() > proof['until'] or any(v.startswith(PREFIX) for v in values(attrs, 25)):
++            return False
++        user, sid, ip = one(attrs, 1), one(attrs, 44), one(attrs, 8)
++        allowed = b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-'
++        if not 1 <= len(sid) <= 128 or any(c not in allowed for c in sid):
++            return False
++        # Local authentication has its own private proof and no home RADIUS.
++        if os.path.lexists(Path('/run/isp-local-auth') / str(proof['pid']) / (sid.decode('ascii') + '.json')):
++            return False
++        if len(ip) != 4 or not self.legacy_process_matches(server, proof):
++            return False
++        # Never use a legacy guess to override a known or pending proxied login.
++        if self.store.db.execute('SELECT 1 FROM routes WHERE server=? AND stopped=0 AND (sid=? OR (username=? AND sid IS NULL)) LIMIT 1',
++                                 (server, sid, user)).fetchone():
++            return False
++        async with self.legacy_slots:
++            cached = self.legacy_cache.get(server)
++            if not cached or cached[0] < time.monotonic():
++                process = await asyncio.create_subprocess_exec('/opt/accel-ppp/1.15.0/bin/accel-cmd', '-H', '127.0.0.1',
++                           '-p', str(2000 + server), 'show sessions username,sid,ip', stdout=asyncio.subprocess.PIPE,
++                           stderr=asyncio.subprocess.DEVNULL)
++                try:
++                    async def read_bounded():
++                        chunks, size = [], 0
++                        while True:
++                            block = await process.stdout.read(65536)
++                            if not block:
++                                return b''.join(chunks)
++                            size += len(block)
++                            if size > 8 << 20:
++                                raise Invalid('legacy inventory exceeds bound')
++                            chunks.append(block)
++                    raw = await asyncio.wait_for(read_bounded(), 2)
++                    await asyncio.wait_for(process.wait(), 1)
++                    if process.returncode or len(raw) > 8 << 20:
++                        return False
++                except (Invalid, TimeoutError, asyncio.CancelledError):
++                    process.kill()
++                    await process.wait()
++                    raise
++                rows, header = set(), False
++                for line in raw.splitlines():
++                    line = line.strip()
++                    if not line or not line.strip(b'-+| \t\r'):
++                        continue
++                    fields = tuple(v.strip() for v in line.split(b'|'))
++                    if fields == (b'username', b'sid', b'ip') and not header:
++                        header = True
++                        continue
++                    if not header or len(fields) != 3 or fields in rows:
++                        return False
++                    rows.add(fields)
++                if not header or not self.legacy_process_matches(server, proof):
++                    return False
++                cached = (time.monotonic() + .25, rows)
++                self.legacy_cache[server] = cached
++            if not self.legacy_process_matches(server, proof) or (user, sid, socket.inet_ntoa(ip).encode()) not in cached[1]:
++                return False
++            self.store.seed(server, next(iter(self.hosts)), user, sid, ip, verified_legacy=True)
++            return True
++
++    async def handle_control(self, reader, writer):
++        try:
++            raw = await asyncio.wait_for(reader.readline(), 2)
++            if len(raw) > 16384:
++                raise Invalid('control request too large')
++            request = json.loads(raw)
++            op = request['op']
++            if op == 'status':
++                result = {'armed': self.store.armed(), 'pending': self.pending, 'errors': self.errors,
++                          'active_owners': self.store.db.execute('SELECT count(*) FROM routes WHERE stopped=0 AND sid IS NOT NULL').fetchone()[0]}
++            elif op == 'arm':
++                self.store.arm(request['enabled'])
++                result = {'armed': self.store.armed()}
++            elif op == 'seed':
++                server = request['server']
++                if server not in self.listeners:
++                    raise Invalid('unknown server')
++                self.store.seed(server, next(iter(self.hosts)), request['username'].encode(), request['sid'].encode(),
++                                socket.inet_aton(request['ip']))
++                result = {'seeded': True}
++            elif op == 'retire_seed':
++                self.store.retire_seed(request['server'], request['username'].encode(), request['sid'].encode(),
++                                       socket.inet_aton(request['ip']))
++                result = {'retired': True}
++            elif op in ('owner', 'owner_server'):
++                attrs = [(int(k), base64.b64decode(v, validate=True)) for k, v in request['attributes']]
++                server = self.store.owner_server(request['source'], attrs) if request['source'] in self.hosts else 0
++                result = {'server': server} if op == 'owner_server' else {'allowed': server > 0 and server == request['server']}
++            else:
++                raise Invalid('unknown operation')
++            writer.write(json.dumps(result).encode() + b'\n')
++        except (Invalid, ValueError, KeyError, TypeError, OSError, sqlite3.Error, TimeoutError):
++            writer.write(b'{"error":"Control operation refused"}\n')
++        finally:
++            with contextlib.suppress(ConnectionError):
++                await writer.drain()
++            writer.close()
++            with contextlib.suppress(ConnectionError):
++                await writer.wait_closed()
++
++    async def start(self):
++        loop = asyncio.get_running_loop()
++        try:
++            for row in self.config['listeners']:
++                for key, accounting in [('auth_port', False), ('acct_port', True)]:
++                    transport, _ = await loop.create_datagram_endpoint(lambda r=row, a=accounting: Datagram(self, r['server'], a),
++                                                                     local_addr=(self.config['nas_ip'], row[key]), family=socket.AF_INET)
++                    self.transports.append(transport)
++            control_path = Path(self.config['state_dir']) / 'control.sock'
++            if control_path.exists():
++                if not stat.S_ISSOCK(control_path.lstat().st_mode):
++                    raise Invalid('unexpected control path')
++                control_path.unlink()
++            self.control = await asyncio.start_unix_server(self.handle_control, str(control_path), limit=16385)
++            os.chmod(control_path, 0o600)
++        except BaseException:
++            await self.close()
++            raise
++
++    async def close(self):
++        for transport in self.transports:
++            transport.close()
++        if self.control:
++            self.control.close()
++            await self.control.wait_closed()
++        for task in list(self.tasks) + list(self.inflight.values()):
++            task.cancel()
++        await asyncio.gather(*list(self.tasks), *list(self.inflight.values()), return_exceptions=True)
++        self.store.close()
++
++
++async def run(config_path):
++    path = Path(config_path)
++    info = path.lstat()
++    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
++        raise Invalid('configuration must be a private regular file owned by the service user')
++    config = json.loads(path.read_text(encoding='utf-8'))
++    proxy = Proxy(config)
++    await proxy.start()
++    notify = os.environ.get('NOTIFY_SOCKET')
++    if notify:
++        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ready:
++            ready.connect('\0' + notify[1:] if notify.startswith('@') else notify)
++            ready.sendall(b'READY=1')
++    try:
++        while True:
++            await asyncio.sleep(60)
++            proxy.store.prune()
++    finally:
++        await proxy.close()
++
++
++if __name__ == '__main__':
++    try:
++        asyncio.run(run(sys.argv[1]))
++    except (Invalid, OSError, sqlite3.Error, ValueError, KeyError, IndexError):
++        # Never print configuration, raw packets or authentication material.
++        print('RADIUS sequential proxy stopped: configuration, storage or listener failure', file=sys.stderr)
++        sys.exit(1)
+--- /dev/null
++++ b/radius_sequential.go
+@@ -0,0 +1,59 @@
++package main
++
++import (
++	"context"
++	_ "embed"
++	"errors"
++	"fmt"
++	"net/netip"
++	"os"
++	"os/exec"
++	"strconv"
++	"strings"
++)
++
++// Kept inside the signed dashboard artifact, rather than downloaded at runtime.
++// A production proxy must run from an independently pinned component copy.
++//
++//go:embed radius_sequential/proxy.py
++var sequentialRadiusProgram string
++
++func runSequentialRadius(config string) error {
++	if os.Geteuid() != 0 {
++		return errors.New("RADIUS proxy requires its protected service context")
++	}
++	cmd := exec.CommandContext(context.Background(), "/usr/bin/python3", "-c", sequentialRadiusProgram, config)
++	cmd.Stdout = os.Stdout
++	cmd.Stderr = os.Stderr
++	return cmd.Run()
++}
++
++func sequentialLogEntries(config string) ([]string, error) {
++	values := readINIValues(config)
++	if values["dashboard-radius.sequential"] != "1" {
++		return nil, nil
++	}
++	auth, e := strconv.Atoi(values["dashboard-radius.sequential-auth-port"])
++	if e != nil || auth < 1024 || auth > 65535 {
++		return nil, errors.New("Cannot inspect sequential RADIUS authentication port")
++	}
++	acct, e := strconv.Atoi(values["dashboard-radius.sequential-acct-port"])
++	if e != nil || acct < 1024 || acct > 65535 {
++		return nil, errors.New("Cannot inspect sequential RADIUS accounting port")
++	}
++	hosts := strings.Split(values["dashboard-radius.sequential-upstreams"], ",")
++	if len(hosts) < 1 || len(hosts) > 8 {
++		return nil, errors.New("Cannot inspect sequential RADIUS endpoints")
++	}
++	out := []string{}
++	seen := map[string]bool{}
++	for _, host := range hosts {
++		address, e := netip.ParseAddr(host)
++		if e != nil || !address.Is4() || address.IsMulticast() || address.IsUnspecified() || seen[host] {
++			return nil, errors.New("Cannot inspect unique sequential RADIUS IPv4 endpoints")
++		}
++		seen[host] = true
++		out = append(out, fmt.Sprintf("%s,proxy,auth-port=%d,acct-port=%d", host, auth, acct))
++	}
++	return out, nil
++}
+--- /dev/null
++++ b/radius_sequential_activation.go
+@@ -0,0 +1,693 @@
++package main
++
++import (
++	"bufio"
++	"context"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strconv"
++	"strings"
++	"time"
++)
++
++const sequentialUnit = "isp-radius-sequential.service"
++const sequentialUnitPath = "/etc/systemd/system/isp-radius-sequential.service"
++const sequentialCoADropin = "/etc/systemd/system/isp-dashboard-coa.service.d/60-sequential-radius.conf"
++const sequentialCoADropinText = "[Unit]\nAfter=isp-radius-sequential.service\n[Service]\nRestrictAddressFamilies=\nRestrictAddressFamilies=AF_INET AF_UNIX\nRuntimeDirectory=isp-radius-coa\nRuntimeDirectoryMode=0700\n"
++
++func sequentialCoADropinContent(state, hash string) string {
++	return sequentialCoADropinText + "ExecStart=\nExecStart=" + strconv.Quote(filepath.Join(sequentialBase(state), "components", hash, "isp-dashboard")) + " --coa-relay\n"
++}
++
++type sequentialUpstream struct {
++	Host string `json:"host"`
++	Auth int    `json:"auth_port"`
++	Acct int    `json:"acct_port"`
++}
++type sequentialListener struct {
++	Server int `json:"server"`
++	Auth   int `json:"auth_port"`
++	Acct   int `json:"acct_port"`
++}
++type sequentialLegacy struct {
++	PID   int    `json:"pid"`
++	Start string `json:"start"`
++	Until int64  `json:"until"`
++}
++type sequentialProxyConfig struct {
++	Schema    int                         `json:"schema"`
++	NASIP     string                      `json:"nas_ip"`
++	NASID     string                      `json:"nas_id"`
++	Secret    string                      `json:"secret"`
++	State     string                      `json:"state_dir"`
++	Timeout   int                         `json:"timeout_ms"`
++	Attempts  int                         `json:"attempts"`
++	Upstreams []sequentialUpstream        `json:"upstreams"`
++	Listeners []sequentialListener        `json:"listeners"`
++	Legacy    map[string]sequentialLegacy `json:"legacy,omitempty"`
++}
++type sequentialActivation struct {
++	Config       sequentialProxyConfig
++	ComponentSHA string
++	Processes    map[int]sequentialLegacy
++}
++type sequentialCommit struct {
++	Phase        string
++	Config       sequentialProxyConfig
++	ComponentSHA string
++}
++
++func sequentialBase(state string) string { return filepath.Join(state, "radius-sequential") }
++func sequentialPorts(id int) (int, int)  { return 40000 + id*2, 40001 + id*2 }
++func sequentialProxyOptions(o PPPOptions, id int) PPPOptions {
++	o.RadiusRejectFallback = false
++	o.RadiusBackups = nil
++	o.RadiusHost = o.NASIP
++	o.AuthPort, o.AcctPort = sequentialPorts(id)
++	o.Timeout = 30
++	o.Retries = 2
++	return o
++}
++func sequentialMetadata(o PPPOptions) string {
++	return fmt.Sprintf("sequential=1\nsequential-upstreams=%s\nsequential-auth-port=%d\nsequential-acct-port=%d\n", strings.Join(radiusEndpointHosts(o), ","), o.AuthPort, o.AcctPort)
++}
++func rewriteSequentialConfig(before string, o PPPOptions, id int) (string, error) {
++	if readINIValues(before)["dashboard-radius.sequential"] == "1" {
++		return "", errors.New("Sequential RADIUS is already active; direct replacement could lose session ownership")
++	}
++	v := readINIValues(before)
++	entries := radiusServerEntries(before)
++	expected := fmt.Sprintf("%s,%s,auth-port=%d,acct-port=%d", o.RadiusHost, o.Secret, o.AuthPort, o.AcctPort)
++	if len(entries) != 1 || entries[0] != expected || v["radius.nas-ip-address"] != o.NASIP || v["radius.nas-identifier"] != o.NASID || v["radius.bind"] != o.NASIP {
++		return "", errors.New("Sequential migration requires one unchanged active primary and NAS identity; review those differences separately")
++	}
++	if v["radius.acct-timeout"] != "0" || v["radius.acct-on"] != "0" || !o.CoA || o.AcctOn || o.AcctTimeout != 0 {
++		return "", errors.New("Sequential migration requires existing shared CoA, Accounting-On off and accounting timeout 0")
++	}
++	after, e := nasReloadConfig(before, sequentialProxyOptions(o, id))
++	if e != nil {
++		return "", e
++	}
++	lines := strings.Split(after, "\n")
++	sections := 0
++	for i, line := range lines {
++		if strings.TrimSpace(line) == "[dashboard-radius]" {
++			sections++
++			lines[i] = line + "\n" + strings.TrimSuffix(sequentialMetadata(o), "\n")
++		}
++	}
++	if sections != 1 {
++		return "", errors.New("Cannot identify one owned shared RADIUS metadata section")
++	}
++	return strings.Join(lines, "\n"), nil
++}
++func readSequentialCommit(state string) (*sequentialCommit, error) {
++	path := filepath.Join(sequentialBase(state), "committed.json")
++	b, e := os.ReadFile(path)
++	if os.IsNotExist(e) {
++		return nil, nil
++	}
++	if e != nil {
++		return nil, e
++	}
++	var result sequentialCommit
++	if len(b) > 256<<10 || json.Unmarshal(b, &result) != nil || result.Config.Schema != 1 {
++		return nil, errors.New("Inspect unreadable sequential RADIUS commit state")
++	}
++	return &result, nil
++}
++func withSequentialServer(cfg string, s PPPServer, state string) (string, error) {
++	o := optionsFor(s)
++	commit, e := readSequentialCommit(state)
++	if e != nil {
++		return "", e
++	}
++	if !o.RadiusRejectFallback {
++		if commit != nil {
++			return "", errors.New("Sequential RADIUS sessions require owner routing; drain or migrate them before returning to native mode")
++		}
++		return cfg, nil
++	}
++	if !s.GlobalRadius || commit == nil || commit.Phase != "active" {
++		return "", errors.New("Use shared Review without restart to activate sequential RADIUS before rebuilding a server")
++	}
++	expected := commit.Config
++	if expected.NASIP != o.NASIP || expected.NASID != o.NASID || expected.Secret != o.Secret || expected.Timeout != o.Timeout*1000 || expected.Attempts != o.Retries {
++		return "", errors.New("Sequential NAS parameters differ from the active component; a separate owner-preserving migration is required")
++	}
++	hosts := radiusEndpointHosts(o)
++	if len(hosts) != len(expected.Upstreams) {
++		return "", errors.New("Sequential RADIUS upstreams differ from the active component")
++	}
++	for i, host := range hosts {
++		u := expected.Upstreams[i]
++		if u.Host != host || u.Auth != o.AuthPort || u.Acct != o.AcctPort {
++			return "", errors.New("Sequential RADIUS upstreams differ from the active component")
++		}
++	}
++	return rewriteSequentialConfig(cfg, o, s.ID)
++}
++func sequentialControlAt(ctx context.Context, path string, request map[string]any) (map[string]any, error) {
++	d := net.Dialer{Timeout: time.Second}
++	conn, e := d.DialContext(ctx, "unix", path)
++	if e != nil {
++		return nil, errors.New("Sequential RADIUS control is unavailable")
++	}
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
++	if e = json.NewEncoder(conn).Encode(request); e != nil {
++		return nil, e
++	}
++	var result map[string]any
++	if json.NewDecoder(io.LimitReader(conn, 4096)).Decode(&result) != nil || result["error"] != nil {
++		return nil, errors.New("Sequential RADIUS control refused the operation")
++	}
++	return result, nil
++}
++func (a *configAgent) sequentialControl(ctx context.Context, request map[string]any) (map[string]any, error) {
++	return sequentialControlAt(ctx, filepath.Join(sequentialBase(a.state), "state", "control.sock"), request)
++}
++func (a *configAgent) sequentialExecutable() (string, error) {
++	if a.engine.root != "" && a.sequentialTestExecutable != nil {
++		return a.sequentialTestExecutable()
++	}
++	return os.Executable()
++}
++func (a *configAgent) sequentialSelfSHA() (string, error) {
++	path, e := a.sequentialExecutable()
++	if e != nil {
++		return "", e
++	}
++	f, e := os.Open(path)
++	if e != nil {
++		return "", e
++	}
++	defer f.Close()
++	h := sha256.New()
++	if _, e = io.Copy(h, f); e != nil {
++		return "", e
++	}
++	return hex.EncodeToString(h.Sum(nil)), nil
++}
++func (a *configAgent) reviewSequentialNAS(caller string) (*PPPSharedReview, error) {
++	if !filepath.IsAbs(a.state) || len(filepath.Join(sequentialBase(a.state), "state", "control.sock")) > 100 || strings.ContainsAny(a.state, "\r\n%") || (a.engine.root == "" && a.state != configState) {
++		return nil, errors.New("Sequential RADIUS requires its default protected state directory and a bounded control socket path")
++	}
++	if _, e := os.Lstat(sequentialBase(a.state)); !os.IsNotExist(e) {
++		return nil, errors.New("Sequential RADIUS already has component state; inspect or drain its owner state before another migration")
++	}
++	for _, path := range []string{sequentialUnitPath, sequentialCoADropin} {
++		if _, e := os.Lstat(a.engine.path(path)); !os.IsNotExist(e) {
++			return nil, errors.New("Inspect existing sequential RADIUS service ownership before migration")
++		}
++	}
++	o := a.commonPPPOptions()
++	if !o.RadiusRejectFallback {
++		return nil, errors.New("Choose sequential rejection fallback first")
++	}
++	if f := validatePPPOptions(o, true); len(f) > 0 {
++		return nil, f
++	}
++	if o.Timeout > 5 || o.Retries > 3 || len(radiusBackupHosts(o)) == 0 || o.Timeout*o.Retries*len(radiusEndpointHosts(o)) > 24 {
++		return nil, errors.New("Use at least one enabled backup, timeout up to 5 seconds, up to 3 attempts and at most 24 seconds across all servers")
++	}
++	if o.AuthMode != "radius" || !o.CoA || o.AcctOn || o.AcctTimeout != 0 {
++		return nil, errors.New("Sequential fallback requires RADIUS, existing CoA, Accounting-On off and accounting timeout 0")
++	}
++	module, e := os.ReadFile(a.engine.path("/opt/isp-dashboard/accel-modules/libradius-dashboard.so"))
++	if e != nil {
++		return nil, e
++	}
++	sum := sha256.Sum256(module)
++	if hex.EncodeToString(sum[:]) != nasReloadModuleSHA {
++		return nil, errors.New("The installed RADIUS module is not qualified for reload-only migration")
++	}
++	hash, e := a.sequentialSelfSHA()
++	if e != nil {
++		return nil, e
++	}
++	seq := &sequentialActivation{ComponentSHA: hash, Processes: map[int]sequentialLegacy{}, Config: sequentialProxyConfig{Schema: 1, NASIP: o.NASIP, NASID: o.NASID, Secret: o.Secret, State: filepath.Join(sequentialBase(a.state), "state"), Timeout: o.Timeout * 1000, Attempts: o.Retries}}
++	for _, host := range radiusEndpointHosts(o) {
++		if host == o.NASIP {
++			return nil, errors.New("A sequential RADIUS upstream cannot be the NAS source address")
++		}
++		seq.Config.Upstreams = append(seq.Config.Upstreams, sequentialUpstream{host, o.AuthPort, o.AcctPort})
++	}
++	for id := 1; id <= maxPPPServers; id++ {
++		auth, acct := sequentialPorts(id)
++		seq.Config.Listeners = append(seq.Config.Listeners, sequentialListener{id, auth, acct})
++	}
++	p := &PPPSharedReview{Caller: caller, Revision: a.ppp.Revision, PoolRevision: a.ipPools.Revision, Expires: time.Now().Add(5 * time.Minute), NAS: &nasReloadPlan{CoARelay: true, Sequential: seq}}
++	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
++	defer cancel()
++	existing, e := a.engine.run(ctx, "systemctl", []string{"show", sequentialUnit, "-p", "LoadState", "-p", "ActiveState", "-p", "FragmentPath"}, "")
++	if e != nil || !strings.Contains("\n"+existing+"\n", "\nLoadState=not-found\n") || !strings.Contains("\n"+existing+"\n", "\nActiveState=inactive\n") || !strings.Contains("\n"+existing+"\n", "\nFragmentPath=\n") {
++		return nil, errors.New("Inspect existing sequential RADIUS unit before activation")
++	}
++	if _, e = a.engine.run(ctx, "systemctl", []string{"is-active", "--quiet", "isp-dashboard-coa.service"}, ""); e != nil {
++		return nil, errors.New("The existing shared CoA relay must be active")
++	}
++	for _, saved := range a.ppp.Servers {
++		if saved.Disabled || saved.Applied == 0 {
++			continue
++		}
++		s := a.effectivePPP(saved)
++		if e = a.validateRadiusIdentity(s); e != nil {
++			return nil, e
++		}
++		path := a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", s.ID))
++		info, e := os.Lstat(path)
++		if e != nil || !info.Mode().IsRegular() {
++			return nil, errors.New("Cannot inspect regular active PPPoE configuration")
++		}
++		before, e := os.ReadFile(path)
++		if e != nil {
++			return nil, e
++		}
++		if reloadServerID(string(before)) != s.ID {
++			return nil, errors.New("Private CLI identity differs from the server")
++		}
++		after, e := rewriteSequentialConfig(string(before), o, s.ID)
++		if e != nil {
++			return nil, fmt.Errorf("%s: %w", s.Name, e)
++		}
++		process, e := a.nasProcess(ctx, s.ID)
++		if e != nil {
++			return nil, e
++		}
++		pid, _ := strconv.Atoi(strings.Split(process, "/")[0])
++		owner, e := poolProcessIdentity(a.engine, pppUnitName(s.ID), pid, s.ID)
++		if e != nil {
++			return nil, e
++		}
++		seq.Processes[s.ID] = sequentialLegacy{pid, strconv.FormatUint(owner.Start, 10), 0}
++		if e = a.nasCLI(ctx, s.ID, "show stat"); e != nil {
++			return nil, e
++		}
++		p.NAS.Servers = append(p.NAS.Servers, nasReloadServer{s.ID, string(before), after, process, uint32(info.Mode().Perm())})
++		p.Plans = append(p.Plans, &PPPReview{Server: s, Config: after})
++	}
++	if len(p.NAS.Servers) == 0 {
++		return nil, errors.New("No active managed PPPoE servers are available for migration")
++	}
++	token := make([]byte, 32)
++	if _, e = rand.Read(token); e != nil {
++		return nil, e
++	}
++	p.Token = hex.EncodeToString(token)
++	return p, nil
++}
++
++func sequentialComponentUnit(state, hash string) string {
++	base := sequentialBase(state)
++	units := []string{}
++	for id := 1; id <= maxPPPServers; id++ {
++		units = append(units, pppUnitName(id))
++	}
++	return fmt.Sprintf("[Unit]\nDescription=Owned sequential RADIUS authentication and accounting\nAfter=network-online.target isp-dashboard-ip.service isp-dashboard-network.service isp-dashboard-routes.service\nWants=network-online.target\nBefore=%s\n\n[Service]\nType=notify\nNotifyAccess=all\nUser=root\nExecStart=%s --radius-sequential-proxy %s\nRestart=on-failure\nRestartSec=5\nTimeoutStartSec=30\nKillMode=control-group\nUMask=0077\nNoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictAddressFamilies=AF_INET AF_UNIX\nCapabilityBoundingSet=\nReadWritePaths=%s\nMemoryMax=128M\nTasksMax=32\nCPUQuota=100%%\n\n[Install]\nWantedBy=multi-user.target\n", strings.Join(units, " "), strconv.Quote(filepath.Join(base, "components", hash, "isp-dashboard")), strconv.Quote(filepath.Join(base, "config.json")), strconv.Quote(filepath.Join(base, "state")))
++}
++
++type sequentialIdentity struct {
++	server        int
++	user, sid, ip string
++}
++
++func (a *configAgent) seedSequentialSessions(ctx context.Context, p *PPPSharedReview, previous map[sequentialIdentity]bool, reconcile bool) error {
++	for _, server := range p.NAS.Servers {
++		identity, e := a.nasProcess(ctx, server.ID)
++		if e != nil || identity != server.Process {
++			return errors.New("A PPPoE process changed during legacy session verification")
++		}
++		raw, e := a.engine.run(ctx, "accel-cmd", []string{"-H", "127.0.0.1", "-p", strconv.Itoa(2000 + server.ID), "show sessions username,sid,ip"}, "")
++		if e != nil || len(raw) > 8<<20 {
++			return errors.New("Cannot read a bounded legacy session inventory")
++		}
++		scanner := bufio.NewScanner(strings.NewReader(raw))
++		scanner.Buffer(make([]byte, 4096), 1<<20)
++		header := false
++		seen := map[string]bool{}
++		for scanner.Scan() {
++			line := strings.TrimSpace(scanner.Text())
++			if line == "" || strings.Trim(line, "-+| \t\r") == "" {
++				continue
++			}
++			fields := strings.Split(line, "|")
++			if len(fields) != 3 {
++				return errors.New("Cannot parse complete legacy session identities")
++			}
++			for i := range fields {
++				fields[i] = strings.TrimSpace(fields[i])
++			}
++			if !header && fields[0] == "username" && fields[1] == "sid" && fields[2] == "ip" {
++				header = true
++				continue
++			}
++			if !header || !radiusSessionPattern.MatchString(fields[1]) || seen[fields[1]] {
++				return errors.New("Ambiguous legacy session inventory")
++			}
++			seen[fields[1]] = true
++			if fields[0] == "" || fields[2] == "" {
++				continue
++			}
++			ip := net.ParseIP(fields[2])
++			if ip == nil || ip.To4() == nil {
++				return errors.New("Invalid legacy subscriber address")
++			}
++			proof := p.NAS.Sequential.Processes[server.ID]
++			markerPath := a.engine.path(fmt.Sprintf("/run/isp-local-auth/%d/%s.json", proof.PID, fields[1]))
++			if _, e := os.Lstat(markerPath); e == nil {
++				if _, e = readLocalAuthMarker(a.engine.root, proof.PID, fields[1], fields[0]); e != nil {
++					return errors.New("Cannot verify a legacy local-authentication marker")
++				}
++				continue
++			} else if !os.IsNotExist(e) {
++				return errors.New("Cannot inspect legacy authentication ownership")
++			}
++			key := sequentialIdentity{server.ID, fields[0], fields[1], fields[2]}
++			ack, e := a.sequentialControl(ctx, map[string]any{"op": "seed", "server": server.ID, "username": fields[0], "sid": fields[1], "ip": fields[2]})
++			if e != nil || ack["seeded"] != true {
++				return errors.New("Cannot confirm legacy session ownership")
++			}
++			if reconcile {
++				delete(previous, key)
++			} else {
++				previous[key] = true
++			}
++		}
++		if !header || scanner.Err() != nil {
++			return errors.New("Incomplete legacy session inventory")
++		}
++		identity, e = a.nasProcess(ctx, server.ID)
++		if e != nil || identity != server.Process {
++			return errors.New("A PPPoE process changed during legacy seeding")
++		}
++	}
++	if reconcile {
++		for key := range previous {
++			ack, e := a.sequentialControl(ctx, map[string]any{"op": "retire_seed", "server": key.server, "username": key.user, "sid": key.sid, "ip": key.ip})
++			if e != nil || ack["retired"] != true {
++				return errors.New("Cannot reconcile a disconnected legacy session")
++			}
++		}
++	}
++	return nil
++}
++
++func (a *configAgent) applySequentialNAS(p *PPPSharedReview) (retErr error) {
++	fresh, e := a.reviewNASReload(p.Caller)
++	if e != nil {
++		return e
++	}
++	if !reflect.DeepEqual(fresh.NAS, p.NAS) {
++		return errors.New("Sequential RADIUS review became stale; review again")
++	}
++	base := sequentialBase(a.state)
++	backup := filepath.Join(a.state, "backups", fmt.Sprintf("radius-sequential-%d", time.Now().UnixNano()))
++	data, e := json.Marshal(p)
++	if e != nil {
++		return e
++	}
++	if e = atomicFile(filepath.Join(backup, "review.json"), data, 0600); e != nil {
++		return e
++	}
++	pending := filepath.Join(a.state, "nas-reload-pending.json")
++	if e = atomicFile(pending, []byte(backup), 0600); e != nil {
++		return e
++	}
++	touched := []nasReloadServer{}
++	armAttempted := false
++	createdUnit := false
++	relayTouched := false
++	stage := "prepare proxy"
++	defer func() {
++		if retErr == nil {
++			if e := os.Remove(pending); e != nil {
++				retErr = errors.New("Sequential activation succeeded; inspect its transaction receipt")
++			}
++			return
++		}
++		rb, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++		defer cancel()
++		if armAttempted {
++			_, _ = a.sequentialControl(rb, map[string]any{"op": "arm", "enabled": false})
++			retErr = fmt.Errorf("Sequential activation requires inspection at %s. New fallback was disarmed where reachable; owner routing and PPPoE were kept running. Do not bypass the proxy. Private backup: %s", stage, backup)
++			return
++		}
++		failures := 0
++		for i := len(touched) - 1; i >= 0; i-- {
++			v := touched[i]
++			id, e := a.nasProcess(rb, v.ID)
++			if e != nil || id != v.Process {
++				failures++
++				continue
++			}
++			path := fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", v.ID)
++			now, e := os.ReadFile(a.engine.path(path))
++			if e != nil || string(now) != v.After {
++				failures++
++				continue
++			}
++			if e = a.engine.write(path, []byte(v.Before), os.FileMode(v.Mode)); e != nil {
++				failures++
++				continue
++			}
++			if e = a.nasCLI(rb, v.ID, "reload"); e != nil {
++				failures++
++				continue
++			}
++			if e = a.nasLoadedHost(rb, v.ID, v.Before); e != nil {
++				failures++
++				continue
++			}
++			id, e = a.nasProcess(rb, v.ID)
++			if e != nil || id != v.Process {
++				failures++
++			}
++		}
++		// Only stop the separate component after every NAS was restored. No PPP
++		// service action is issued, even on partial rollback.
++		if failures == 0 && createdUnit {
++			if _, e = a.engine.run(rb, "systemctl", []string{"disable", "--now", sequentialUnit}, ""); e != nil {
++				failures++
++			}
++		}
++		if failures == 0 {
++			for path, expected := range map[string]string{sequentialUnitPath: sequentialComponentUnit(a.state, p.NAS.Sequential.ComponentSHA), sequentialCoADropin: sequentialCoADropinContent(a.state, p.NAS.Sequential.ComponentSHA)} {
++				raw, e := os.ReadFile(a.engine.path(path))
++				if os.IsNotExist(e) {
++					continue
++				}
++				if e != nil || string(raw) != expected {
++					failures++
++					continue
++				}
++				if os.Remove(a.engine.path(path)) != nil {
++					failures++
++				}
++			}
++			if createdUnit {
++				if _, e = a.engine.run(rb, "systemctl", []string{"daemon-reload"}, ""); e != nil {
++					failures++
++				}
++			}
++			if relayTouched {
++				if _, e = a.engine.run(rb, "systemctl", []string{"restart", "isp-dashboard-coa.service"}, ""); e != nil {
++					failures++
++				}
++				if _, e = a.engine.run(rb, "systemctl", []string{"is-active", "--quiet", "isp-dashboard-coa.service"}, ""); e != nil {
++					failures++
++				}
++			}
++			if failures == 0 {
++				if _, e := os.Stat(base); e == nil {
++					if e = os.Rename(base, filepath.Join(backup, "component-state")); e != nil {
++						failures++
++					}
++				}
++				if failures == 0 && os.Remove(pending) != nil {
++					failures++
++				}
++			}
++		}
++		retErr = fmt.Errorf("Sequential activation failed at %s; reload-only rollback attempted (%d errors). Inspect private backup %s and component state before retrying. No PPPoE restart was issued", stage, failures, backup)
++	}()
++	seq := p.NAS.Sequential
++	config := seq.Config
++	config.Legacy = map[string]sequentialLegacy{}
++	for id, proof := range seq.Processes {
++		proof.Until = time.Now().Add(10 * time.Minute).Unix()
++		config.Legacy[strconv.Itoa(id)] = proof
++	}
++	if e = os.MkdirAll(filepath.Join(base, "state"), 0700); e != nil {
++		return e
++	}
++	executable, e := a.sequentialExecutable()
++	if e != nil {
++		return e
++	}
++	input, e := os.Open(executable)
++	if e != nil {
++		return e
++	}
++	defer input.Close()
++	component := filepath.Join(base, "components", seq.ComponentSHA, "isp-dashboard")
++	if e = os.MkdirAll(filepath.Dir(component), 0700); e != nil {
++		return e
++	}
++	output, e := os.OpenFile(component, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
++	if e != nil {
++		return e
++	}
++	h := sha256.New()
++	_, copyErr := io.Copy(io.MultiWriter(output, h), input)
++	if copyErr == nil {
++		copyErr = output.Sync()
++	}
++	closeErr := output.Close()
++	if copyErr != nil {
++		return copyErr
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	if hex.EncodeToString(h.Sum(nil)) != seq.ComponentSHA {
++		return errors.New("Component executable changed after review")
++	}
++	data, e = json.Marshal(config)
++	if e != nil {
++		return e
++	}
++	if e = atomicFile(filepath.Join(base, "config.json"), data, 0600); e != nil {
++		return e
++	}
++	if e = a.engine.write(sequentialUnitPath, []byte(sequentialComponentUnit(a.state, seq.ComponentSHA)), 0644); e != nil {
++		return e
++	}
++	createdUnit = true
++	if e = a.engine.write(sequentialCoADropin, []byte(sequentialCoADropinContent(a.state, seq.ComponentSHA)), 0644); e != nil {
++		return e
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
++	defer cancel()
++	for _, command := range []struct {
++		name string
++		args []string
++	}{{"systemd-analyze", []string{"verify", a.engine.path(sequentialUnitPath)}}, {"systemctl", []string{"daemon-reload"}}, {"systemctl", []string{"enable", "--now", sequentialUnit}}} {
++		if _, e = a.engine.run(ctx, command.name, command.args, ""); e != nil {
++			return e
++		}
++	}
++	status, e := a.sequentialControl(ctx, map[string]any{"op": "status"})
++	if e != nil || status["armed"] != false {
++		return errors.New("Proxy did not prove disarmed readiness")
++	}
++	ids := []int{}
++	for _, server := range p.NAS.Servers {
++		ids = append(ids, server.ID)
++	}
++	stage = "verify local RADIUS data channels"
++	if e = a.probeSequential(ctx, config, ids); e != nil {
++		return e
++	}
++	stage = "refresh owner-aware CoA relay"
++	relayTouched = true
++	if _, e = a.engine.run(ctx, "systemctl", []string{"restart", "isp-dashboard-coa.service"}, ""); e != nil {
++		return e
++	}
++	if _, e = a.engine.run(ctx, "systemctl", []string{"is-active", "--quiet", "isp-dashboard-coa.service"}, ""); e != nil {
++		return e
++	}
++	seeds := map[sequentialIdentity]bool{}
++	if e = a.seedSequentialSessions(ctx, p, seeds, false); e != nil {
++		return e
++	}
++	for _, v := range p.NAS.Servers {
++		stage = fmt.Sprintf("server %d reload", v.ID)
++		identity, e := a.nasProcess(ctx, v.ID)
++		if e != nil || identity != v.Process {
++			return errors.New("PPP process changed")
++		}
++		path := fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", v.ID)
++		now, e := os.ReadFile(a.engine.path(path))
++		if e != nil || string(now) != v.Before {
++			return errors.New("Server configuration changed")
++		}
++		if e = a.engine.write(path, []byte(v.After), os.FileMode(v.Mode)); e != nil {
++			return e
++		}
++		touched = append(touched, v)
++		if e = a.nasCLI(ctx, v.ID, "reload"); e != nil {
++			return e
++		}
++		if e = a.nasLoadedHost(ctx, v.ID, v.After); e != nil {
++			return e
++		}
++		identity, e = a.nasProcess(ctx, v.ID)
++		if e != nil || identity != v.Process {
++			return errors.New("PPP process changed after reload")
++		}
++	}
++	stage = "post-reload legacy inventory"
++	if e = a.seedSequentialSessions(ctx, p, seeds, true); e != nil {
++		return e
++	}
++	stage = "recheck local RADIUS data channels"
++	if e = a.probeSequential(ctx, config, ids); e != nil {
++		return e
++	}
++	stage = "verify committed CoA ownership filters"
++	if _, e = a.engine.run(ctx, "systemctl", []string{"restart", "isp-dashboard-coa.service"}, ""); e != nil {
++		return e
++	}
++	if e = a.verifySequentialCoA(ctx, p.NAS); e != nil {
++		return e
++	}
++	commit := sequentialCommit{"arming", config, seq.ComponentSHA}
++	data, e = json.Marshal(commit)
++	if e != nil {
++		return e
++	}
++	if e = atomicFile(filepath.Join(base, "committed.json"), data, 0600); e != nil {
++		return e
++	}
++	stage = "arm fallback"
++	armAttempted = true
++	status, e = a.sequentialControl(ctx, map[string]any{"op": "arm", "enabled": true})
++	if e != nil || status["armed"] != true {
++		return errors.New("Cannot verify fallback commit")
++	}
++	commit.Phase = "active"
++	data, e = json.Marshal(commit)
++	if e != nil {
++		return e
++	}
++	if e = atomicFile(filepath.Join(base, "committed.json"), data, 0600); e != nil {
++		return e
++	}
++	return nil
++}
++
++func disarmSequentialRadius(state string) error {
++	if os.Geteuid() != 0 {
++		return errors.New("Root is required for emergency fallback disarm")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	result, e := sequentialControlAt(ctx, filepath.Join(sequentialBase(state), "state", "control.sock"), map[string]any{"op": "arm", "enabled": false})
++	if e != nil {
++		return e
++	}
++	if result["armed"] != false {
++		return errors.New("Cannot verify fallback disarm")
++	}
++	return nil
++}
+--- /dev/null
++++ b/radius_sequential_activation_test.go
+@@ -0,0 +1,483 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++)
++
++type sequentialTestControl struct {
++	mu          sync.Mutex
++	armed       bool
++	seedFailure bool
++	loseArmACK  bool
++	badCoAReady bool
++	seedServers []int
++	operations  []string
++	listener    net.Listener
++}
++
++func (c *sequentialTestControl) state() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.armed }
++func (c *sequentialTestControl) serve(t *testing.T, path string) {
++	t.Helper()
++	listener, e := net.Listen("unix", path)
++	if e != nil {
++		t.Fatal(e)
++	}
++	c.listener = listener
++	t.Cleanup(func() { listener.Close() })
++	go func() {
++		for {
++			conn, e := listener.Accept()
++			if e != nil {
++				return
++			}
++			func() {
++				defer conn.Close()
++				var in map[string]any
++				if json.NewDecoder(conn).Decode(&in) != nil {
++					return
++				}
++				c.mu.Lock()
++				defer c.mu.Unlock()
++				op, _ := in["op"].(string)
++				c.operations = append(c.operations, op)
++				out := map[string]any{}
++				switch op {
++				case "status":
++					out["armed"] = c.armed
++				case "seed":
++					c.seedServers = append(c.seedServers, int(in["server"].(float64)))
++					if c.seedFailure {
++						out["error"] = "synthetic seed failure"
++					} else {
++						out["seeded"] = true
++					}
++				case "retire_seed":
++					out["retired"] = true
++				case "arm":
++					enabled, _ := in["enabled"].(bool)
++					c.armed = enabled
++					if enabled && c.loseArmACK {
++						c.loseArmACK = false
++						return
++					}
++					out["armed"] = c.armed
++				default:
++					out["error"] = "unexpected control request"
++				}
++				_ = json.NewEncoder(conn).Encode(out)
++			}()
++		}
++	}()
++}
++
++func sequentialFixture(t *testing.T) (*configAgent, *PPPSharedReview, *[]string, *sequentialTestControl) {
++	t.Helper()
++	a, _, calls := nasReloadFixture(t)
++	short, e := os.MkdirTemp("", "sqa-")
++	if e != nil {
++		t.Fatal(e)
++	}
++	t.Cleanup(func() { os.RemoveAll(short) })
++	a.state = short
++	o := *a.ppp.Common
++	o.RadiusRejectFallback = true
++	o.RadiusReplicasReady = false
++	o.RadiusBackups = []PPPRadiusBackup{{"192.0.2.18", true}}
++	a.ppp.Common = &o
++	for _, server := range a.ppp.Servers {
++		path := fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", server.ID)
++		raw, e := os.ReadFile(a.engine.path(path))
++		if e != nil {
++			t.Fatal(e)
++		}
++		primary := o
++		primary.RadiusRejectFallback = false
++		primary.RadiusBackups = nil
++		cfg, e := nasReloadConfig(string(raw), primary)
++		if e != nil {
++			t.Fatal(e)
++		}
++		if e = a.engine.write(path, []byte(cfg), 0600); e != nil {
++			t.Fatal(e)
++		}
++		pid := 1200 + server.ID
++		fields := make([]string, 20)
++		for i := range fields {
++			fields[i] = "0"
++		}
++		fields[0] = "S"
++		fields[19] = strconv.Itoa(50000 + server.ID)
++		if e = a.engine.write(fmt.Sprintf("/proc/%d/stat", pid), []byte(fmt.Sprintf("%d (accel-pppd) %s", pid, strings.Join(fields, " "))), 0600); e != nil {
++			t.Fatal(e)
++		}
++		cmd := []byte("/opt/accel-ppp/1.15.0/sbin/accel-pppd\x00-c\x00" + path + "\x00")
++		if e = a.engine.write(fmt.Sprintf("/proc/%d/cmdline", pid), cmd, 0600); e != nil {
++			t.Fatal(e)
++		}
++	}
++	control := &sequentialTestControl{}
++	a.sequentialTestProbe = func(context.Context, sequentialProxyConfig, []int) error { return nil }
++	coaFields := make([]string, 20)
++	for i := range coaFields {
++		coaFields[i] = "0"
++	}
++	coaFields[0] = "S"
++	coaFields[19] = "424242"
++	if e = a.engine.write("/proc/4242/stat", []byte("4242 (isp-dashboard) "+strings.Join(coaFields, " ")), 0600); e != nil {
++		t.Fatal(e)
++	}
++	executable, e := os.Executable()
++	if e != nil {
++		t.Fatal(e)
++	}
++	if e = os.Symlink(executable, a.engine.path("/proc/4242/exe")); e != nil {
++		t.Fatal(e)
++	}
++	a.engine.run = func(ctx context.Context, n string, args []string, in string) (string, error) {
++		*calls = append(*calls, n+" "+strings.Join(args, " "))
++		if n == "systemd-analyze" {
++			return "", nil
++		}
++		if n == "systemctl" {
++			if args[0] == "show" && args[1] == "isp-dashboard-coa.service" {
++				return "ActiveState=active\nMainPID=4242\n", nil
++			}
++			if args[0] == "show" && args[1] == sequentialUnit {
++				return "LoadState=not-found\nActiveState=inactive\nFragmentPath=\n", nil
++			}
++			if args[0] == "restart" && args[1] == "isp-dashboard-coa.service" {
++				targets := sequentialCoATargets(readCoATargets(a.engine.path("/etc/accel-ppp/servers")))
++				if len(targets) > 0 {
++					digest := sequentialCoADigest(targets)
++					if control.badCoAReady {
++						digest = "wrong-loaded-targets"
++					}
++					if e = writeSequentialCoAReady(a.engine.path(sequentialCoAReadyPath), 4242, "424242", digest); e != nil {
++						return "", e
++					}
++				}
++				return "", nil
++			}
++			if args[0] == "show" {
++				id, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(args[1], "isp-pppoe-server-"), ".service"))
++				return fmt.Sprintf("ActiveState=active\nMainPID=%d\nExecMainStartTimestampMonotonic=%d\n", 1200+id, 50000+id), nil
++			}
++			if args[0] == "enable" && len(args) > 2 && args[2] == sequentialUnit {
++				control.serve(t, filepath.Join(sequentialBase(a.state), "state", "control.sock"))
++				return "", nil
++			}
++			if args[0] == "disable" && control.listener != nil {
++				control.listener.Close()
++			}
++			return "", nil
++		}
++		if n == "accel-cmd" {
++			port, _ := strconv.Atoi(args[3])
++			id := port - 2000
++			command := args[len(args)-1]
++			if command == "reload" {
++				return "OK\n", nil
++			}
++			if command == "show sessions username,sid,ip" {
++				return fmt.Sprintf("username | sid | ip\nlegacy%d | session-%d | 100.64.0.%d\n", id, id, 10+id), nil
++			}
++			raw, _ := os.ReadFile(a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", id)))
++			host := strings.Split(readINIValues(string(raw))["radius.server"], ",")[0]
++			return "uptime: 1\nradius(1, " + host + "):\n", nil
++		}
++		return "", errors.New("unreviewed command")
++	}
++	p, e := a.reviewNASReload("synthetic")
++	if e != nil {
++		t.Fatal(e)
++	}
++	if p.NAS.Sequential == nil {
++		t.Fatal("no sequential plan")
++	}
++	return a, p, calls, control
++}
++func checkNoPPPServiceMutation(t *testing.T, calls []string) {
++	t.Helper()
++	for _, cmd := range calls {
++		if strings.HasPrefix(cmd, "systemctl ") && strings.Contains(cmd, "isp-pppoe-server-") && !strings.HasPrefix(cmd, "systemctl show ") {
++			t.Fatal("PPPoE service mutation", cmd)
++		}
++		if strings.HasPrefix(cmd, "tc ") || strings.HasPrefix(cmd, "nft ") || strings.Contains(cmd, "terminate ") {
++			t.Fatal("dataplane/rate mutation", cmd)
++		}
++	}
++}
++func TestSequentialActivationSuccessUsesOnlyReloadAndPreservesDrafts(t *testing.T) {
++	a, p, calls, control := sequentialFixture(t)
++	before, _ := json.Marshal(a.ppp)
++	if e := a.applyNASReload(p); e != nil {
++		t.Fatal(e)
++	}
++	after, _ := json.Marshal(a.ppp)
++	if string(before) != string(after) {
++		t.Fatal("unrelated saved settings changed")
++	}
++	if !control.state() {
++		t.Fatal("fallback not armed")
++	}
++	commit, e := readSequentialCommit(a.state)
++	if e != nil || commit == nil || commit.Phase != "active" {
++		t.Fatal("missing commit", e)
++	}
++	for _, server := range p.NAS.Servers {
++		raw, _ := os.ReadFile(a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", server.ID)))
++		if string(raw) != server.After {
++			t.Fatal("wrong NAS configuration")
++		}
++	}
++	checkNoPPPServiceMutation(t, *calls)
++	if _, e = os.Stat(filepath.Join(a.state, "nas-reload-pending.json")); !os.IsNotExist(e) {
++		t.Fatal("transaction receipt not cleared")
++	}
++	unit, _ := os.ReadFile(a.engine.path(sequentialUnitPath))
++	if !strings.Contains(string(unit), "Type=notify") || !strings.Contains(string(unit), p.NAS.Sequential.ComponentSHA) || strings.Contains(string(unit), "/opt/isp-dashboard/isp-dashboard --radius-sequential-proxy") {
++		t.Fatal("component not independent and pinned")
++	}
++	drop, _ := os.ReadFile(a.engine.path(sequentialCoADropin))
++	if !strings.Contains(string(drop), p.NAS.Sequential.ComponentSHA+"/isp-dashboard\" --coa-relay") {
++		t.Fatal("CoA did not use the pinned release")
++	}
++}
++func TestSequentialActivationReconcilesDepartedLegacySession(t *testing.T) {
++	a, p, calls, control := sequentialFixture(t)
++	original := a.engine.run
++	reads := 0
++	a.engine.run = func(ctx context.Context, n string, args []string, in string) (string, error) {
++		if n == "accel-cmd" && args[3] == "2001" && args[len(args)-1] == "show sessions username,sid,ip" {
++			reads++
++			if reads == 2 {
++				return "username | sid | ip\n", nil
++			}
++		}
++		return original(ctx, n, args, in)
++	}
++	if e := a.applyNASReload(p); e != nil {
++		t.Fatal(e)
++	}
++	control.mu.Lock()
++	defer control.mu.Unlock()
++	if strings.Count(strings.Join(control.operations, ","), "retire_seed") != 1 {
++		t.Fatal("incorrect legacy reconciliation", control.operations)
++	}
++	checkNoPPPServiceMutation(t, *calls)
++}
++func TestSequentialActivationPendingReceiptAfterReview(t *testing.T) {
++	a, p, calls, _ := sequentialFixture(t)
++	path := filepath.Join(a.state, "nas-reload-pending.json")
++	if e := os.WriteFile(path, []byte("unrelated"), 0600); e != nil {
++		t.Fatal(e)
++	}
++	if e := a.applyNASReload(p); e == nil {
++		t.Fatal("new transaction ignored")
++	}
++	if raw, _ := os.ReadFile(path); string(raw) != "unrelated" {
++		t.Fatal("overwrote private transaction")
++	}
++	checkNoPPPServiceMutation(t, *calls)
++}
++func TestSequentialActivationProbeFailureBeforeNASWrites(t *testing.T) {
++	a, p, calls, _ := sequentialFixture(t)
++	a.sequentialTestProbe = func(context.Context, sequentialProxyConfig, []int) error { return errors.New("missing listener") }
++	if e := a.applyNASReload(p); e == nil || !strings.Contains(e.Error(), "0 errors") {
++		t.Fatal(e)
++	}
++	for _, c := range *calls {
++		if strings.HasSuffix(c, " reload") || strings.Contains(c, "restart isp-dashboard-coa") {
++			t.Fatal("unnecessary migration action", c)
++		}
++	}
++	checkNoPPPServiceMutation(t, *calls)
++}
++func TestSequentialActivationPreCommitFailureRestoresFilesAndStopsOnlyProxy(t *testing.T) {
++	a, p, calls, _ := sequentialFixture(t)
++	original := a.engine.run
++	failed := false
++	a.engine.run = func(ctx context.Context, n string, args []string, in string) (string, error) {
++		if n == "accel-cmd" && args[3] == "2002" && args[len(args)-1] == "reload" && !failed {
++			failed = true
++			return "", errors.New("synthetic reload failure")
++		}
++		return original(ctx, n, args, in)
++	}
++	e := a.applyNASReload(p)
++	if e == nil || !strings.Contains(e.Error(), "0 errors") {
++		t.Fatal(e)
++	}
++	for _, server := range p.NAS.Servers {
++		raw, _ := os.ReadFile(a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", server.ID)))
++		if string(raw) != server.Before {
++			t.Fatal("precommit rollback did not restore exact bytes")
++		}
++	}
++	if _, e = os.Stat(sequentialBase(a.state)); !os.IsNotExist(e) {
++		t.Fatal("failed component state was not preserved in private recovery archive")
++	}
++	for _, path := range []string{sequentialUnitPath, sequentialCoADropin} {
++		if _, e = os.Stat(a.engine.path(path)); !os.IsNotExist(e) {
++			t.Fatal("owned service file not restored")
++		}
++	}
++	checkNoPPPServiceMutation(t, *calls)
++}
++func TestSequentialActivationPartialRollbackKeepsDisarmedProxyAvailable(t *testing.T) {
++	a, p, calls, control := sequentialFixture(t)
++	original := a.engine.run
++	a.engine.run = func(ctx context.Context, n string, args []string, in string) (string, error) {
++		if n == "accel-cmd" && args[3] == "2002" && args[len(args)-1] == "reload" {
++			return "", errors.New("persistent synthetic reload failure")
++		}
++		return original(ctx, n, args, in)
++	}
++	if e := a.applyNASReload(p); e == nil || strings.Contains(e.Error(), "(0 errors)") {
++		t.Fatal(e)
++	}
++	if control.state() {
++		t.Fatal("incomplete migration armed")
++	}
++	for _, cmd := range *calls {
++		if cmd == "systemctl disable --now "+sequentialUnit {
++			t.Fatal("proxy stopped while a NAS may still reference it")
++		}
++	}
++	if _, e := os.Stat(filepath.Join(a.state, "nas-reload-pending.json")); e != nil {
++		t.Fatal("partial rollback receipt missing")
++	}
++	checkNoPPPServiceMutation(t, *calls)
++}
++func TestSequentialActivationLostCommitACKNeverBypassesOwnerRouting(t *testing.T) {
++	a, p, calls, control := sequentialFixture(t)
++	control.loseArmACK = true
++	if e := a.applyNASReload(p); e == nil || !strings.Contains(e.Error(), "Do not bypass") {
++		t.Fatal(e)
++	}
++	if control.state() {
++		t.Fatal("new fallback was not disarmed")
++	}
++	for _, server := range p.NAS.Servers {
++		raw, _ := os.ReadFile(a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", server.ID)))
++		if string(raw) != server.After {
++			t.Fatal("post-commit failure bypassed owner accounting")
++		}
++	}
++	for _, cmd := range *calls {
++		if cmd == "systemctl disable --now "+sequentialUnit {
++			t.Fatal("owner component stopped after commit attempt")
++		}
++	}
++	checkNoPPPServiceMutation(t, *calls)
++}
++func TestSequentialActivationRejectsForeignAndStaleConfig(t *testing.T) {
++	a, p, calls, _ := sequentialFixture(t)
++	server := p.NAS.Servers[0]
++	path := fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", server.ID)
++	if e := a.engine.write(path, []byte(server.Before+"\n# foreign change\n"), 0600); e != nil {
++		t.Fatal(e)
++	}
++	before := len(*calls)
++	if e := a.applyNASReload(p); e == nil {
++		t.Fatal("stale plan accepted")
++	}
++	for _, cmd := range (*calls)[before:] {
++		if strings.Contains(cmd, " reload") || strings.Contains(cmd, "enable --now") {
++			t.Fatal("stale transaction mutated runtime")
++		}
++	}
++}
++func TestSequentialActivationGeneratedServersKeepOwnerRouting(t *testing.T) {
++	a, p, _, _ := sequentialFixture(t)
++	if e := a.applyNASReload(p); e != nil {
++		t.Fatal(e)
++	}
++	s := a.effectivePPP(a.ppp.Servers[0])
++	s.ID = 3
++	cfg, e := pppConfig(s, a.state)
++	if e != nil {
++		t.Fatal(e)
++	}
++	v := readINIValues(cfg)
++	if v["dashboard-radius.sequential"] != "1" || !strings.Contains(v["radius.server"], "auth-port=40006,acct-port=40007") {
++		t.Fatal("new server bypassed proxy")
++	}
++	native := optionsFor(s)
++	native.RadiusRejectFallback = false
++	s.Options = &native
++	if _, e = pppConfig(s, a.state); e == nil {
++		t.Fatal("existing owner routing silently removed")
++	}
++}
++func TestSequentialActivationDoesNotRequireFalseReplicaDeclaration(t *testing.T) {
++	s, _ := nasTestConfig(t)
++	o := optionsFor(s)
++	o.RadiusBackups = []PPPRadiusBackup{{"192.0.2.18", true}}
++	if validatePPPOptions(o, true)["radius_replicas_ready"] == "" {
++		t.Fatal("outage-mode gate removed")
++	}
++	o.RadiusRejectFallback = true
++	if e := validatePPPOptions(o, true); len(e) > 0 {
++		t.Fatal("independent-approval mode requires a false replica statement", e)
++	}
++}
++
++func TestSequentialActivationCoAReadinessMismatchCannotArm(t *testing.T) {
++	a, p, calls, control := sequentialFixture(t)
++	control.badCoAReady = true
++	if e := a.applyNASReload(p); e == nil || !strings.Contains(e.Error(), "0 errors") {
++		t.Fatal("unproven CoA filters were not rolled back", e)
++	}
++	if control.state() {
++		t.Fatal("fallback armed before owner filters were verified")
++	}
++	for _, server := range p.NAS.Servers {
++		raw, _ := os.ReadFile(a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", server.ID)))
++		if string(raw) != server.Before {
++			t.Fatal("CoA barrier failure left modified NAS config")
++		}
++	}
++	checkNoPPPServiceMutation(t, *calls)
++}
++
++func TestSequentialActivationExcludesVerifiedLocalAccounts(t *testing.T) {
++	if os.Geteuid() != 0 {
++		t.Skip("root-owned local marker fixture required")
++	}
++	a, p, calls, control := sequentialFixture(t)
++	dir := a.engine.path("/run/isp-local-auth/1201")
++	if e := os.MkdirAll(dir, 0700); e != nil {
++		t.Fatal(e)
++	}
++	marker := LocalAuthMarker{1, "legacy1", "session-1", 1201}
++	raw, _ := json.Marshal(marker)
++	if e := os.WriteFile(filepath.Join(dir, "session-1.json"), raw, 0600); e != nil {
++		t.Fatal(e)
++	}
++	if e := a.applyNASReload(p); e != nil {
++		t.Fatal(e)
++	}
++	control.mu.Lock()
++	seeds := append([]int{}, control.seedServers...)
++	control.mu.Unlock()
++	if len(seeds) == 0 {
++		t.Fatal("RADIUS accounts were not seeded")
++	}
++	for _, id := range seeds {
++		if id == 1 {
++			t.Fatal("local authentication was incorrectly assigned to RADIUS")
++		}
++	}
++	checkNoPPPServiceMutation(t, *calls)
++}
+--- /dev/null
++++ b/radius_sequential_coa.go
+@@ -0,0 +1,48 @@
++package main
++
++import (
++	"encoding/json"
++	"io"
++	"net"
++	"time"
++)
++
++const sequentialControlSocket = "/var/lib/isp-dashboard-config/radius-sequential/state/control.sock"
++
++func sequentialCoAOwnerAt(path string, source string, packet []byte) int {
++	if !validRadiusPacket(packet) {
++		return 0
++	}
++	attrs := [][2]any{}
++	for offset := 20; offset < len(packet); offset += int(packet[offset+1]) {
++		kind := packet[offset]
++		switch kind {
++		case 1, 4, 8, 32, 44:
++			attrs = append(attrs, [2]any{int(kind), append([]byte(nil), packet[offset+2:offset+int(packet[offset+1])]...)})
++		}
++	}
++	conn, e := net.DialTimeout("unix", path, 250*time.Millisecond)
++	if e != nil {
++		return 0
++	}
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
++	request := struct {
++		Op         string   `json:"op"`
++		Source     string   `json:"source"`
++		Attributes [][2]any `json:"attributes"`
++	}{"owner_server", source, attrs}
++	if e = json.NewEncoder(conn).Encode(request); e != nil {
++		return 0
++	}
++	var reply struct {
++		Server int    `json:"server"`
++		Error  string `json:"error"`
++	}
++	dec := json.NewDecoder(io.LimitReader(conn, 1024))
++	dec.DisallowUnknownFields()
++	if dec.Decode(&reply) != nil || reply.Error != "" || reply.Server < 1 || reply.Server > maxPPPServers {
++		return 0
++	}
++	return reply.Server
++}
+--- /dev/null
++++ b/radius_sequential_coa_ready.go
+@@ -0,0 +1,168 @@
++package main
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"strconv"
++	"strings"
++	"time"
++)
++
++const sequentialCoAReadyPath = "/run/isp-radius-coa/sequential-ready.json"
++
++type sequentialCoAReady struct {
++	PID    int    `json:"pid"`
++	Start  string `json:"start"`
++	Digest string `json:"digest"`
++}
++
++func sequentialCoATargets(wanted map[string][]coaTarget) map[string][]coaTarget {
++	out := map[string][]coaTarget{}
++	for address, targets := range wanted {
++		for _, target := range targets {
++			if target.GuardServer > 0 {
++				out[address] = targets
++				break
++			}
++		}
++	}
++	return out
++}
++func sequentialCoADigest(targets map[string][]coaTarget) string {
++	type publicTarget struct {
++		Source, Backend string
++		Server          int
++	}
++	out := map[string][]publicTarget{}
++	for address, list := range targets {
++		for _, target := range list {
++			out[address] = append(out[address], publicTarget{target.Source, target.Backend, target.GuardServer})
++		}
++	}
++	raw, _ := json.Marshal(out)
++	sum := sha256.Sum256(raw)
++	return hex.EncodeToString(sum[:])
++}
++func processStartFile(path string) (string, error) {
++	raw, e := os.ReadFile(path)
++	if e != nil {
++		return "", e
++	}
++	end := strings.LastIndexByte(string(raw), ')')
++	if end < 0 {
++		return "", errors.New("Cannot inspect process start")
++	}
++	fields := strings.Fields(string(raw[end+1:]))
++	if len(fields) <= 19 {
++		return "", errors.New("Cannot inspect process start")
++	}
++	start, e := strconv.ParseUint(fields[19], 10, 64)
++	if e != nil || start == 0 {
++		return "", errors.New("Invalid process start")
++	}
++	return fields[19], nil
++}
++func writeSequentialCoAReady(path string, pid int, start, digest string) error {
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	if path == sequentialCoAReadyPath {
++		status, e := sequentialControlAt(ctx, sequentialControlSocket, map[string]any{"op": "status"})
++		if e != nil || status["armed"] == nil {
++			return errors.New("Cannot verify CoA access to session ownership")
++		}
++	}
++	raw, e := json.Marshal(sequentialCoAReady{pid, start, digest})
++	if e != nil {
++		return e
++	}
++	return atomicFile(path, raw, 0600)
++}
++func (a *configAgent) verifySequentialCoA(ctx context.Context, plan *nasReloadPlan) error {
++	componentSHA := plan.Sequential.ComponentSHA
++	root := a.engine.path("/etc/accel-ppp/servers")
++	config := plan.Sequential.Config
++	targets := sequentialCoATargets(readCoATargets(root))
++	for _, server := range plan.Servers {
++		current, e := os.ReadFile(a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", server.ID)))
++		if e != nil || string(current) != server.After {
++			return errors.New("Active configuration changed before CoA readiness")
++		}
++		address := net.JoinHostPort(config.NASIP, readINIValues(server.After)["dashboard-radius.coa-port"])
++		for _, home := range config.Upstreams {
++			n := 0
++			for _, t := range targets[address] {
++				if t.GuardServer == server.ID && t.Source == home.Host && t.Backend == fmt.Sprintf("127.0.0.1:%d", 30000+server.ID) {
++					n++
++				}
++			}
++			if n != 1 {
++				return errors.New("Reviewed upstream is missing from the guarded CoA relay")
++			}
++		}
++	}
++	raw, e := a.engine.run(ctx, "systemctl", []string{"show", "isp-dashboard-coa.service", "-p", "MainPID", "-p", "ActiveState"}, "")
++	if e != nil {
++		return errors.New("Cannot inspect owner-aware CoA relay")
++	}
++	pid := 0
++	active := false
++	for _, line := range strings.Split(raw, "\n") {
++		key, value, ok := strings.Cut(line, "=")
++		if !ok {
++			continue
++		}
++		if key == "MainPID" {
++			pid, _ = strconv.Atoi(value)
++		}
++		if key == "ActiveState" {
++			active = value == "active"
++		}
++	}
++	if pid <= 1 || !active {
++		return errors.New("Owner-aware CoA relay is not active")
++	}
++	start, e := processStartFile(a.engine.path("/proc/" + strconv.Itoa(pid) + "/stat"))
++	if e != nil {
++		return e
++	}
++	executable, e := os.Open(a.engine.path("/proc/" + strconv.Itoa(pid) + "/exe"))
++	if e != nil {
++		return e
++	}
++	h := sha256.New()
++	_, copyErr := io.Copy(h, executable)
++	executable.Close()
++	if copyErr != nil || hex.EncodeToString(h.Sum(nil)) != componentSHA {
++		return errors.New("CoA relay build differs from the reviewed component")
++	}
++	if len(targets) == 0 {
++		return errors.New("No owner-guarded CoA targets are configured")
++	}
++	digest := sequentialCoADigest(targets)
++	deadline := time.NewTimer(5 * time.Second)
++	defer deadline.Stop()
++	for {
++		data, e := os.ReadFile(a.engine.path(sequentialCoAReadyPath))
++		var ready sequentialCoAReady
++		if e == nil && len(data) < 4096 && json.Unmarshal(data, &ready) == nil && ready.PID == pid && ready.Start == start && ready.Digest == digest {
++			now, e := processStartFile(a.engine.path("/proc/" + strconv.Itoa(pid) + "/stat"))
++			if e == nil && now == start {
++				return nil
++			}
++		}
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-deadline.C:
++			return errors.New("CoA ownership filters did not prove complete readiness")
++		case <-time.After(50 * time.Millisecond):
++		}
++	}
++}
+--- /dev/null
++++ b/radius_sequential_native_test.go
+@@ -0,0 +1,277 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++)
++
++// Opt-in only; the runner mounts private /etc and /var/lib trees first. Every
++// systemctl action below is simulated against owned child processes. The host
++// service manager is never used to activate/restart a service in this test.
++func TestSequentialNativeActivation(t *testing.T) {
++	input := os.Getenv("ISP_SEQUENTIAL_NATIVE_CONTEXT")
++	if input == "" {
++		t.Skip("isolated native context not supplied")
++	}
++	for _, kind := range []string{"net", "mnt"} {
++		self, e := os.Readlink("/proc/self/ns/" + kind)
++		if e != nil {
++			t.Fatal(e)
++		}
++		host, e := os.Readlink("/proc/1/ns/" + kind)
++		if e != nil || host == self {
++			t.Fatal("native activation requires private namespaces")
++		}
++	}
++	var in struct {
++		Binary, Root, Secret string
++		NASPID               int
++	}
++	raw, e := os.ReadFile(input)
++	if e != nil || json.Unmarshal(raw, &in) != nil || in.NASPID <= 1 {
++		t.Fatal("bad synthetic context", e)
++	}
++	if !strings.HasPrefix(in.Binary, "/opt/isp-stage/github-radius-sequential-") {
++		t.Fatal("candidate executable not in the owned stage")
++	}
++	state := configState
++	engine := newApplyEngine(state)
++	engine.root = "/"
++	a := &configAgent{state: state, engine: engine, sequentialTestExecutable: func() (string, error) { return in.Binary, nil }}
++	s, _ := nasTestConfig(t)
++	s.Interface = "n1s"
++	s.Applied = 1
++	s.Revision = 3
++	o := optionsFor(s)
++	o.RadiusHost = "192.0.2.1"
++	o.RadiusBackups = []PPPRadiusBackup{{"192.0.2.2", true}}
++	o.RadiusRejectFallback = true
++	o.NASIP = "192.0.2.3"
++	o.NASID = "local-auth-fixture-1"
++	o.Secret = in.Secret
++	o.CoASecret = in.Secret
++	o.AuthPort = 18120
++	o.AcctPort = 18130
++	o.Timeout = 1
++	o.Retries = 1
++	a.ppp = PPPState{Revision: 9, Common: &o, Servers: []PPPServer{s}}
++	start, e := processStartFile(fmt.Sprintf("/proc/%d/stat", in.NASPID))
++	if e != nil {
++		t.Fatal(e)
++	}
++	var proxy, coa *exec.Cmd
++	kill := func(cmd *exec.Cmd) {
++		if cmd != nil && cmd.Process != nil && cmd.ProcessState == nil {
++			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
++			_ = cmd.Wait()
++		}
++	}
++	t.Cleanup(func() { kill(proxy); kill(coa) })
++	spawn := func(name string, args ...string) (*exec.Cmd, error) {
++		cmd := exec.Command(name, args...)
++		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
++		log, e := os.OpenFile(filepath.Join(in.Root, fmt.Sprintf("child-%d.log", time.Now().UnixNano())), os.O_CREATE|os.O_WRONLY, 0600)
++		if e != nil {
++			return nil, e
++		}
++		cmd.Stdout = log
++		cmd.Stderr = log
++		e = cmd.Start()
++		log.Close()
++		if e == nil {
++			if start, se := processStartFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid)); se == nil {
++				if receipt, re := os.OpenFile(filepath.Join(in.Root, "owned-children.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); re == nil {
++					_ = json.NewEncoder(receipt).Encode(map[string]any{"pid": cmd.Process.Pid, "start": start})
++					receipt.Close()
++				}
++			}
++		}
++		return cmd, e
++	}
++	coa, e = spawn(in.Binary, "--coa-relay")
++	if e != nil {
++		t.Fatal(e)
++	}
++	calls := []string{}
++	injectFailure := true
++	actualCLI := func(ctx context.Context, args []string) (string, error) {
++		out, e := exec.CommandContext(ctx, "/opt/accel-ppp/1.15.0/bin/accel-cmd", args...).CombinedOutput()
++		return string(out), e
++	}
++	engine.run = func(ctx context.Context, name string, args []string, body string) (string, error) {
++		calls = append(calls, name+" "+strings.Join(args, " "))
++		if name == "accel-cmd" {
++			out, e := actualCLI(ctx, args)
++			if args[len(args)-1] == "reload" && injectFailure {
++				injectFailure = false
++				return "", errors.New("synthetic lost reload acknowledgement")
++			}
++			return out, e
++		}
++		if name == "systemd-analyze" {
++			out, e := exec.CommandContext(ctx, "/usr/bin/systemd-analyze", args...).CombinedOutput()
++			return string(out), e
++		}
++		if name != "systemctl" {
++			return "", errors.New("unexpected native fixture command")
++		}
++		switch args[0] {
++		case "show":
++			if args[1] == sequentialUnit {
++				return "LoadState=not-found\nActiveState=inactive\nFragmentPath=\n", nil
++			}
++			if args[1] == "isp-dashboard-coa.service" {
++				return fmt.Sprintf("ActiveState=active\nMainPID=%d\n", coa.Process.Pid), nil
++			}
++			if args[1] == pppUnitName(1) {
++				return fmt.Sprintf("ActiveState=active\nMainPID=%d\nExecMainStartTimestampMonotonic=%s\n", in.NASPID, start), nil
++			}
++		case "is-active":
++			if args[len(args)-1] == "isp-dashboard-coa.service" && coa.ProcessState == nil {
++				return "", nil
++			}
++		case "daemon-reload":
++			return "", nil
++		case "restart":
++			if args[1] == "isp-dashboard-coa.service" {
++				kill(coa)
++				var e error
++				coa, e = spawn(in.Binary, "--coa-relay")
++				return "", e
++			}
++		case "enable":
++			if len(args) == 3 && args[1] == "--now" && args[2] == sequentialUnit {
++				hash, e := a.sequentialSelfSHA()
++				if e != nil {
++					return "", e
++				}
++				proxy, e = spawn(filepath.Join(sequentialBase(a.state), "components", hash, "isp-dashboard"), "--radius-sequential-proxy", filepath.Join(sequentialBase(a.state), "config.json"))
++				if e != nil {
++					return "", e
++				}
++				for attempt := 0; attempt < 100; attempt++ {
++					if status, e := a.sequentialControl(ctx, map[string]any{"op": "status"}); e == nil && status["armed"] == false {
++						return "", nil
++					}
++					time.Sleep(30 * time.Millisecond)
++				}
++				return "", errors.New("proxy failed to become ready")
++			}
++		case "disable":
++			if len(args) == 3 && args[2] == sequentialUnit {
++				kill(proxy)
++				proxy = nil
++				return "", nil
++			}
++		}
++		return "", errors.New("unreviewed service command in native fixture")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
++	defer cancel()
++	before, e := actualCLI(ctx, []string{"-H", "127.0.0.1", "-p", "2001", "show sessions username,ifname,sid,ip,state"})
++	if e != nil || !strings.Contains(before, "native-legacy") {
++		t.Fatal("legacy session missing", e)
++	}
++	cfgPath := "/etc/accel-ppp/servers/1/accel-ppp.conf"
++	original, e := os.ReadFile(cfgPath)
++	if e != nil {
++		t.Fatal(e)
++	}
++	plan, e := a.reviewNASReload("native")
++	if e != nil {
++		t.Fatal(e)
++	}
++	if e = a.applyNASReload(plan); e == nil || !strings.Contains(e.Error(), "0 errors") {
++		t.Fatal("native precommit failure did not roll back safely", e)
++	}
++	restored, _ := os.ReadFile(cfgPath)
++	if string(restored) != string(original) {
++		t.Fatal("native rollback did not restore exact configuration")
++	}
++	after, e := actualCLI(ctx, []string{"-H", "127.0.0.1", "-p", "2001", "show sessions username,ifname,sid,ip,state"})
++	if e != nil || after != before {
++		t.Fatal("rollback changed existing PPP session", e)
++	}
++	plan, e = a.reviewNASReload("native")
++	if e != nil {
++		t.Fatal(e)
++	}
++	if e = a.applyNASReload(plan); e != nil {
++		t.Fatal(e)
++	}
++	after, e = actualCLI(ctx, []string{"-H", "127.0.0.1", "-p", "2001", "show sessions username,ifname,sid,ip,state"})
++	if e != nil || after != before {
++		t.Fatal("migration changed existing PPP session", e)
++	}
++	currentStart, e := processStartFile(fmt.Sprintf("/proc/%d/stat", in.NASPID))
++	if e != nil || currentStart != start {
++		t.Fatal("NAS process restarted", e)
++	}
++	cfg, _ := os.ReadFile(cfgPath)
++	scrub := func(raw string) string {
++		section := ""
++		out := []string{}
++		for _, line := range strings.Split(raw, "\n") {
++			trim := strings.TrimSpace(line)
++			if strings.HasPrefix(trim, "[") {
++				section = trim
++			}
++			skip := false
++			if section == "[radius]" {
++				key, _, ok := strings.Cut(trim, "=")
++				for _, allowed := range nasReloadKeys {
++					if ok && key == allowed {
++						line = key + "=<connection>"
++					}
++				}
++			}
++			if section == "[dashboard-radius]" && strings.HasPrefix(trim, "sequential") {
++				skip = true
++			}
++			if !skip {
++				out = append(out, line)
++			}
++		}
++		return strings.Join(out, "\n")
++	}
++	if scrub(string(original)) != scrub(string(cfg)) {
++		t.Fatal("non-connection rate/pool/PPP configuration changed")
++	}
++	if e = os.WriteFile(filepath.Join(in.Root, "controller-ready"), []byte("ready"), 0600); e != nil {
++		t.Fatal(e)
++	}
++	deadline := time.Now().Add(25 * time.Second)
++	for {
++		if _, e = os.Stat(filepath.Join(in.Root, "controller-continue")); e == nil {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("external synthetic client test timed out")
++		}
++		time.Sleep(50 * time.Millisecond)
++	}
++	final, e := actualCLI(ctx, []string{"-H", "127.0.0.1", "-p", "2001", "show sessions username,ifname,sid,ip,state"})
++	if e != nil || !strings.Contains(final, "native-legacy") || !strings.Contains(final, "native-backup") {
++		t.Fatal("native sessions missing after cutover", e)
++	}
++	checkNoPPPServiceMutation(t, calls)
++	status, e := a.sequentialControl(ctx, map[string]any{"op": "status"})
++	if e != nil || status["armed"] != true {
++		t.Fatal("fallback not committed", e)
++	}
++	report := map[string]any{"reload_only_controller_passed": true, "real_precommit_rollback_preserved_session": true, "real_success_preserved_session": true, "same_nas_process": true, "non_connection_config_byte_equal": true, "coa_readiness_barrier_verified": true, "new_backup_session_verified": true, "production_service_manager_calls": 0, "synthetic_nas_pid": in.NASPID, "private_cli_port": strconv.Itoa(2001)}
++	data, _ := json.MarshalIndent(report, "", "  ")
++	if e = os.WriteFile(filepath.Join(in.Root, "controller-result.json"), data, 0600); e != nil {
++		t.Fatal(e)
++	}
++}
+--- /dev/null
++++ b/radius_sequential_probe.go
+@@ -0,0 +1,87 @@
++package main
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/md5"
++	"crypto/rand"
++	"crypto/subtle"
++	"encoding/binary"
++	"errors"
++	"net"
++	"strconv"
++	"time"
++)
++
++func (a *configAgent) probeSequential(ctx context.Context, config sequentialProxyConfig, ids []int) error {
++	if a.engine.root != "" && a.sequentialTestProbe != nil {
++		return a.sequentialTestProbe(ctx, config, ids)
++	}
++	source := net.ParseIP(config.NASIP).To4()
++	if source == nil {
++		return errors.New("Cannot probe the configured local NAS address")
++	}
++	for _, id := range ids {
++		if id < 1 || id > maxPPPServers {
++			return errors.New("Invalid local RADIUS listener identity")
++		}
++		auth, acct := sequentialPorts(id)
++		for index, port := range []int{auth, acct} {
++			if e := ctx.Err(); e != nil {
++				return e
++			}
++			packet := []byte{12, byte(id), 0, 0}
++			nonce := make([]byte, 16)
++			if _, e := rand.Read(nonce); e != nil {
++				return e
++			}
++			packet = append(packet, nonce...)
++			packet = append(packet, 4, 6)
++			packet = append(packet, source...)
++			packet = append(packet, 32, byte(len(config.NASID)+2))
++			packet = append(packet, []byte(config.NASID)...)
++			packet = append(packet, 80, 18)
++			packet = append(packet, make([]byte, 16)...)
++			binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
++			mac := hmac.New(md5.New, []byte(config.Secret))
++			mac.Write(packet)
++			copy(packet[len(packet)-16:], mac.Sum(nil))
++			remote := &net.UDPAddr{IP: source, Port: port}
++			conn, e := net.DialUDP("udp4", &net.UDPAddr{IP: source}, remote)
++			if e != nil {
++				return errors.New("Cannot open a local RADIUS health probe")
++			}
++			_ = conn.SetDeadline(time.Now().Add(700 * time.Millisecond))
++			_, e = conn.Write(packet)
++			buf := make([]byte, 4097)
++			n := 0
++			if e == nil {
++				n, e = conn.Read(buf)
++			}
++			conn.Close()
++			if e != nil || n != 38 || !validRadiusPacket(buf[:n]) || buf[0] != []byte{2, 5}[index] || buf[1] != packet[1] || buf[20] != 80 || buf[21] != 18 {
++				return errors.New("Local RADIUS listener " + strconv.Itoa(port) + " did not return a valid health response; no upstream authentication probe was sent")
++			}
++			reply := buf[:n]
++			digest := md5.New()
++			digest.Write(reply[:4])
++			digest.Write(packet[4:20])
++			digest.Write(reply[20:])
++			digest.Write([]byte(config.Secret))
++			if subtle.ConstantTimeCompare(digest.Sum(nil), reply[4:20]) != 1 {
++				return errors.New("Local RADIUS health response signature failed")
++			}
++			signed := append([]byte(nil), reply...)
++			copy(signed[4:20], packet[4:20])
++			for i := 22; i < 38; i++ {
++				signed[i] = 0
++			}
++			mac = hmac.New(md5.New, []byte(config.Secret))
++			mac.Write(signed)
++			if !hmac.Equal(mac.Sum(nil), reply[22:38]) {
++				return errors.New("Local RADIUS health Message-Authenticator failed")
++			}
++		}
++	}
++	return nil
++}
+--- /dev/null
++++ b/radius_sequential_test.go
+@@ -0,0 +1,76 @@
++package main
++
++import (
++	"bufio"
++	"encoding/json"
++	"net"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestSequentialOwnerLookupIsExactAndFailsClosed(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "owner.sock")
++	listener, e := net.Listen("unix", path)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer listener.Close()
++	done := make(chan bool, 1)
++	go func() {
++		c, e := listener.Accept()
++		if e != nil {
++			done <- false
++			return
++		}
++		defer c.Close()
++		var req struct {
++			Op         string               `json:"op"`
++			Server     int                  `json:"server"`
++			Source     string               `json:"source"`
++			Attributes [][2]json.RawMessage `json:"attributes"`
++		}
++		line, _ := bufio.NewReader(c).ReadBytes('\n')
++		if json.Unmarshal(line, &req) != nil {
++			done <- false
++			return
++		}
++		good := req.Op == "owner_server" && req.Source == "192.0.2.18" && len(req.Attributes) == 1
++		_, _ = c.Write([]byte("{\"server\":13}\n"))
++		done <- good
++	}()
++	if sequentialCoAOwnerAt(path, "192.0.2.18", coaTestRequest("synthetic-secret")) != 13 {
++		t.Fatal("verified owner refused")
++	}
++	if !<-done {
++		t.Fatal("owner request did not retain exact session selectors")
++	}
++	if sequentialCoAOwnerAt(path+"-missing", "192.0.2.18", coaTestRequest("synthetic-secret")) != 0 {
++		t.Fatal("missing owner service accepted")
++	}
++	if sequentialCoAOwnerAt(path, "192.0.2.18", []byte{1}) != 0 {
++		t.Fatal("malformed request accepted")
++	}
++}
++
++func TestSequentialLogUsesRealUpstreamsWithoutSecrets(t *testing.T) {
++	cfg := "[dashboard-radius]\nsequential=1\nsequential-upstreams=192.0.2.10,192.0.2.18\nsequential-auth-port=1812\nsequential-acct-port=1813\n"
++	entries, e := sequentialLogEntries(cfg)
++	if e != nil || len(entries) != 2 || entries[1] != "192.0.2.18,proxy,auth-port=1812,acct-port=1813" {
++		t.Fatal(entries, e)
++	}
++	if _, e = sequentialLogEntries(strings.ReplaceAll(cfg, "192.0.2.18", "192.0.2.10")); e == nil {
++		t.Fatal("duplicate metadata accepted")
++	}
++	if _, e = sequentialLogEntries(strings.ReplaceAll(cfg, "sequential-acct-port=1813", "")); e == nil {
++		t.Fatal("incomplete metadata accepted")
++	}
++}
++
++func TestNASReloadSequentialCannotBypassOwnerRouting(t *testing.T) {
++	s, cfg := nasTestConfig(t)
++	cfg = strings.Replace(cfg, "shared=1\n", "shared=1\nsequential=1\n", 1)
++	if _, e := nasReloadConfig(cfg, optionsFor(s)); e == nil || !strings.Contains(e.Error(), "owner routing") {
++		t.Fatal("native review could bypass sequential owner state", e)
++	}
++}
+--- a/web/app.js
++++ b/web/app.js
+@@ -964,5 +964,5 @@
+  {key:'radius_pools',label:'Use RADIUS service pools',type:'checkbox',help:'Framed-Pool matches an IP pool name exactly. A fixed RADIUS IP takes priority. Unknown pools refuse login; missing attributes use the shared remote pool.'},
+  {key:'radius_host',label:'Primary RADIUS IP',help:'Preferred replica. Backup RADIUS servers are configured below; all use the shared ports and secrets.'},{key:'nas_ip',label:'NAS / source IP',help:'Must be assigned to this host and match the RADIUS NAS entry. All server profiles use this NAS address.'},{key:'nas_id',label:'NAS identifier',help:'One NAS identifier is shared by all profiles.'},
+- {key:'secret',label:'NAS shared secret',type:'password',help:'Leave blank to keep a stored secret. This is not the web-admin password.'},{key:'auth_port',label:'Authentication port',type:'number',min:1024,max:65535,help:'Usually UDP 1812.'},{key:'acct_port',label:'Accounting port',type:'number',min:1024,max:65535,help:'Usually UDP 1813.'},{key:'timeout',label:'Request timeout (seconds)',type:'number',min:1,max:30,help:'Recommended: 3.'},{key:'retries',label:'Request attempts',type:'number',min:1,max:10,help:'Recommended: 3.'},{key:'radius_replicas_ready',label:'Replica readiness confirmed',type:'checkbox',help:'Manual confirmation: replicas have synchronized users/passwords, policies and quota state, and only one automatic CoA controller is active. Adding addresses does not provide database or NetFlow replication.'}]},
++ {key:'secret',label:'NAS shared secret',type:'password',help:'Leave blank to keep a stored secret. This is not the web-admin password.'},{key:'auth_port',label:'Authentication port',type:'number',min:1024,max:65535,help:'Usually UDP 1812.'},{key:'acct_port',label:'Accounting port',type:'number',min:1024,max:65535,help:'Usually UDP 1813.'},{key:'timeout',label:'Request timeout (seconds)',type:'number',min:1,max:30,help:'Recommended: 3.'},{key:'retries',label:'Request attempts',type:'number',min:1,max:10,help:'Recommended: 3.'},{key:'radius_reject_fallback',label:'Try backup after any rejection or timeout',type:'checkbox',help:'Sequential mode: the backup may accept an account rejected for expiry, suspension or password mismatch on the primary. Accounting and CoA stay with its accepting server. This does not replicate quota databases or NetFlow. Activation starts a separate pinned proxy and refreshes only the CoA relay; PPPoE is reloaded without restarts.'},{key:'radius_replicas_ready',label:'Replica readiness confirmed',type:'checkbox',help:'Manual confirmation: replicas have synchronized users/passwords, policies and quota state, and only one automatic CoA controller is active. Adding addresses does not provide database or NetFlow replication.'}]},
+  {key:'sessions',title:'Session limits',intro:'Accel enforces one session per username within this process. Set the RADIUS simultaneous-use policy to 1 across all NAS devices.',fields:[
+  {key:'single_session',label:'Second login',choices:[['deny','Reject second login'],['replace','Replace old session']],help:'Reject keeps the first session connected. Replace disconnects the old session after authorization; RADIUS may still reject it.'},{key:'ignore_case',label:'Ignore username letter case',type:'checkbox',help:'Enable only if RADIUS also treats usernames without letter case.'},{key:'max_sessions',label:'Maximum sessions',type:'number',min:1,max:8192,help:'Limit per server process. Total capacity across all servers is limited by the shared pool pair.'}]},
+@@ -2555,5 +2555,5 @@
+ const radiusBackupBox=document.createElement('section');
+ radiusBackupBox.className='panel';
+-radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. All replicas need matching users, usable passwords, policies and quota state. A healthy server’s rejection is final. Adding a backup does not copy databases or change NetFlow destinations. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
++radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. Adding a backup does not copy databases or change NetFlow destinations. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
+ byId('pppoe-connection-view').append(radiusBackupBox);
+ const radiusBackupDialog=document.createElement('dialog');
+@@ -2566,5 +2566,5 @@
+ function setRadiusBackupBusy(busy        ){radiusBackupBusy=busy;renderRadiusBackups();if(busy&&radiusBackupDialog.open)radiusBackupDialog.close()}
+ function renderRadiusBackups(){
+- const rows=byId('radius-backup-rows');rows.replaceChildren();
++ const rows=byId('radius-backup-rows');rows.replaceChildren();const sequential=pppOptionField('radius_reject_fallback').checked;const readyLabel=pppOptionField('radius_replicas_ready').closest('label');if(readyLabel)readyLabel.hidden=sequential;
+  (byId('radius-backup-add')                     ).disabled=radiusBackupBusy||radiusBackupDraft.length>=7;
+  for(const [index,b] of radiusBackupDraft.entries()){
+@@ -2575,5 +2575,5 @@
+  }
+  if(!radiusBackupDraft.length){const row=document.createElement('tr'),cell=text('td','No backup configured. Current primary remains unchanged.');cell.setAttribute('colspan','3');row.append(cell);rows.append(row)}
+- put('radius-backup-status',radiusBackupDraft.filter(b=>b.enabled).length+' enabled backup(s) in draft. Shared credentials and ports apply to every replica.');
++ put('radius-backup-status',radiusBackupDraft.filter(b=>b.enabled).length+' enabled backup(s) in draft. '+(sequential?'Sequential: primary first, then backup after any rejection or timeout.':'Outage failover: a healthy rejection is final.')+' Shared credentials and ports apply to every server.');
+ }
+ function openRadiusBackup(index       ){
+@@ -2602,4 +2602,6 @@
+ byId('pppoe-options-recommended').addEventListener('click',()=>{(pppOptionField('radius_replicas_ready')                    ).checked=false});
+ 
++
++pppOptionField('radius_reject_fallback').addEventListener('input',()=>{pppOptionField('radius_replicas_ready').checked=false;renderRadiusBackups()});
+ startDashboardVisibility();
+ 
