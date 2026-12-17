@@ -1,0 +1,1401 @@
+--- a/config_agent.go
++++ b/config_agent.go
+@@ -23,6 +23,8 @@
+ const configState = "/var/lib/isp-dashboard-config"
+ 
+ type configAgent struct {
++	netflowRadiusPending       *netflowRadiusReview
++	netflowRadiusInspect       func(context.Context, ...string) ([]byte, error)
+ 	sequentialTestExecutable func()(string,error)
+ 	sequentialTestProbe func(context.Context,sequentialProxyConfig,[]int)error
+ 	clientFirewallReview       *ClientFirewallReview
+@@ -291,6 +293,10 @@
+ 		a.handleClientFirewall(w, r)
+ 		return
+ 	}
++	if r.URL.Path == netflowRadiusPath || strings.HasPrefix(r.URL.Path, netflowRadiusPath+"/") {
++		a.handleNetflowRadius(w, r)
++		return
++	}
+ 	if r.URL.Path == "/api/qos" || strings.HasPrefix(r.URL.Path, "/api/qos/") {
+ 		a.handleQOS(w, r)
+ 		return
+--- a/config_web.go
++++ b/config_web.go
+@@ -27,11 +27,12 @@
+ 		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", configSocket)
+ 	}, MaxIdleConns: 2, MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second}}
+ 	routes := []string{"/api/radius-log/sample", "/api/updates", "/api/updates/check", "/api/updates/connect", "/api/updates/apply", "/api/updates/rollback", "/api/asn-refresh", "/api/asn-refresh/status", "/api/asn-refresh/preview", "/api/asn-refresh/apply", "/api/asn-refresh/run", "/api/client-firewall/interfaces", "/api/client-firewall", "/api/client-firewall/save", "/api/client-firewall/preview", "/api/client-firewall/apply", "/api/shaper/groups/catalog", "/api/shaper/groups/catalog/preview", "/api/shaper/groups/catalog/apply", "/api/shaper/groups/catalog/job", "/api/tools/torch", "/api/tools/torch/interfaces", "/api/wireos", "/api/wireos/save", "/api/shaper/groups/mode", "/api/shaper/groups/apply", "/api/shaper/groups", "/api/shaper/groups/save", "/api/shaper/groups/resolve", "/api/shaper/groups/preview", "/api/shaper/groups/test", "/api/tuning/connection-bursts/batch/status", "/api/tuning/connection-bursts/batch/preview", "/api/tuning/connection-bursts/batch/apply", "/api/tuning/connection-bursts/batch/stop", "/api/qos/clients", "/api/qos/clients/save", "/api/qos/clients/preview", "/api/qos/clients/apply", "/api/subscriber/action", "/api/radius-services", "/api/radius-services/fetch", "/api/radius-services/save", "/api/radius-services/save-attributes", "/api/radius-services/save-rate", "/api/radius-services/discard", "/api/radius-services/preview", "/api/radius-services/apply", "/api/radius-services/live/preview", "/api/radius-services/live/apply", "/api/radius-services/live/cancel", "/api/radius-services/live/results", "/api/qos", "/api/qos/traffic", "/api/qos/save", "/api/qos/preview", "/api/qos/apply", "/api/tuning", "/api/tuning/connection-bursts", "/api/tuning/connection-bursts/save", "/api/tuning/connection-bursts/previous", "/api/tuning/connection-bursts/preview", "/api/tuning/connection-bursts/apply", "/api/tuning/inspect", "/api/tuning/save", "/api/tuning/previous", "/api/tuning/preview", "/api/tuning/apply", "/api/shaper", "/api/shaper/save", "/api/shaper/preview", "/api/shaper/apply", "/api/shaper/status", "/api/shaper/traffic", "/api/radius-attributes", "/api/config", "/api/config/save", "/api/config/preview", "/api/config/apply", "/api/vlans", "/api/vlans/preview", "/api/vlans/apply", "/api/pppoe", "/api/pppoe/defaults", "/api/pppoe/defaults/save", "/api/pppoe/defaults/update-all", "/api/pppoe/save-server", "/api/pppoe/save-user", "/api/pppoe/preview", "/api/pppoe/apply", "/api/pppoe/status", "/api/pppoe/save-options", "/api/pppoe/save-pools", "/api/pppoe/preview-all", "/api/pppoe/apply-all", "/api/pppoe/diagnostics", "/api/interfaces/details", "/api/ip/addresses", "/api/ip/pools", "/api/ip/pools/save", "/api/ip/pools/live", "/api/ip/pools/live/preview", "/api/ip/pools/live/apply", "/api/ip/addresses/preview", "/api/ip/addresses/apply", "/api/ip/addresses/keep", "/api/ip/addresses/rollback", "/api/ip/address-lists", "/api/ip/address-lists/detail", "/api/ip/address-lists/save", "/api/ip/address-lists/refresh", "/api/vlans/edit/preview", "/api/vlans/edit/apply", "/api/control", "/api/control/delete/preview", "/api/control/delete/apply", "/api/control/preview", "/api/control/apply", "/api/control/keep", "/api/control/rollback", "/api/routes", "/api/routes/preview", "/api/routes/apply", "/api/routes/keep", "/api/routes/rollback"}
++	routes = append(routes, netflowRadiusPath, netflowRadiusPath+"/review", netflowRadiusPath+"/apply")
+ 	for _, path := range routes {
+ 		path := path
+ 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+ 			expected := "POST"
+-			if path == "/api/updates" || path == "/api/client-firewall" || path == "/api/client-firewall/interfaces" {
++			if path == netflowRadiusPath || path == "/api/updates" || path == "/api/client-firewall" || path == "/api/client-firewall/interfaces" {
+ 				expected = "GET"
+ 			}
+ 			if path == "/api/tools/torch/interfaces" || path == "/api/wireos" || path == "/api/shaper/groups/catalog" || path == "/api/shaper/groups/catalog/job" || path == "/api/shaper/groups/mode" || path == "/api/shaper/groups" || path == "/api/tuning/connection-bursts/batch/status" || path == "/api/qos/clients" || path == "/api/asn-refresh" || path == "/api/asn-refresh/status" || path == "/api/radius-services" || path == "/api/qos" || path == "/api/qos/traffic" || path == "/api/tuning" || path == "/api/tuning/connection-bursts" || path == "/api/shaper" || path == "/api/radius-attributes" || path == "/api/config" || path == "/api/vlans" || path == "/api/pppoe" || path == "/api/pppoe/defaults" || path == "/api/ip/addresses" || path == "/api/ip/pools" || path == "/api/ip/pools/live" || path == "/api/ip/address-lists" || path == "/api/control" || path == "/api/routes" {
+--- a/dashboard_visibility.ts
++++ b/dashboard_visibility.ts
+@@ -18,7 +18,7 @@
+  if(path==='/api/subscriber/action')return ['ping','torch'].includes(String((body as {action?:string})?.action));
+  return path.endsWith('/preview')||path.endsWith('/preview-all')||[
+   '/api/shaper/groups/resolve','/api/shaper/status','/api/shaper/traffic','/api/interfaces/details','/api/tuning/inspect',
+-  '/api/pppoe/status','/api/pppoe/diagnostics','/api/ip/address-lists/detail',
++  '/api/pppoe/netflow/review','/api/pppoe/status','/api/pppoe/diagnostics','/api/ip/address-lists/detail',
+   '/api/radius-services/fetch','/api/radius-services/live/results'
+  ].includes(path);
+ }
+@@ -40,6 +40,7 @@
+  }
+ }
+ function dashboardStopCollection(){
++ if(typeof pausePPPNetflow==='function')pausePPPNetflow();
+  if(typeof pauseRadiusLog==='function')pauseRadiusLog();
+  if(typeof pauseUpdates==='function')pauseUpdates();
+  window.dispatchEvent(new Event("isp-torch-stop"));
+--- a/main.go
++++ b/main.go
+@@ -516,6 +516,12 @@
+ 	return loopback(addr) || (cert != "" && key != "")
+ }
+ func main() {
++	if len(os.Args) == 2 && os.Args[1] == "--netflow-radius-sync" {
++		if err := runNetflowRadiusSync(); err != nil {
++			log.Fatal(err)
++		}
++		return
++	}
+ 	if len(os.Args) == 2 && os.Args[1] == "--nexus-api-agent" {
+ 		runNexusAPIAgent(onlineReadSessions, pingSubscriber, captureSubscriberTorch)
+ 		return
+--- /dev/null
++++ b/netflow_radius.go
+@@ -0,0 +1,337 @@
++package main
++
++import (
++    "context"
++    "crypto/rand"
++    _ "embed"
++    "encoding/hex"
++    "encoding/json"
++    "errors"
++    "fmt"
++    "net/http"
++    "os"
++    "os/exec"
++    "path/filepath"
++    "slices"
++    "strconv"
++    "time"
++)
++
++//go:embed radius_targets.py
++var netflowRadiusTargets string
++
++//go:embed netflow_radius_runtime.py
++var netflowRadiusRuntime string
++
++const netflowRadiusPath = "/api/pppoe/netflow"
++const netflowRadiusState = "netflow-radius.json"
++const netflowRadiusService = "isp-dashboard-netflow-radius.service"
++const netflowRadiusTimer = "isp-dashboard-netflow-radius.timer"
++
++const netflowRadiusServiceText = `[Unit]
++Description=Reconcile PPPoE NetFlow collectors with active RADIUS servers
++After=fibernet-netflow.service
++ConditionPathExists=/var/lib/isp-dashboard-config/netflow-radius.json
++ConditionPathExists=/proc/sys/net/netflow/destination
++
++[Service]
++Type=oneshot
++ExecStart=/opt/isp-dashboard/isp-dashboard --netflow-radius-sync
++TimeoutStartSec=25
++UMask=0077
++NoNewPrivileges=yes
++ProtectSystem=strict
++ProtectHome=yes
++PrivateTmp=yes
++ProtectKernelModules=yes
++ProtectControlGroups=yes
++ReadWritePaths=/run/fibernet-netflow /proc/sys/net/netflow/destination
++RestrictAddressFamilies=AF_INET AF_NETLINK AF_UNIX
++CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE
++MemoryMax=48M
++TasksMax=16
++`
++
++const netflowRadiusTimerText = `[Unit]
++Description=Keep PPPoE NetFlow collectors in sync with RADIUS activation
++
++[Timer]
++OnActiveSec=1min
++OnUnitInactiveSec=1min
++AccuracySec=10s
++
++[Install]
++WantedBy=timers.target
++`
++
++type netflowRadiusView struct {
++    Available bool `json:"available"`
++    Enabled bool `json:"enabled"`
++    Active []string `json:"active"`
++    Targets []string `json:"targets"`
++    Error string `json:"error,omitempty"`
++    Status string `json:"status,omitempty"`
++    Token string `json:"token,omitempty"`
++    Fingerprint string `json:"fingerprint,omitempty"`
++}
++
++type netflowRadiusReview struct {
++    token, caller, fingerprint string
++    enabled bool
++    expires time.Time
++}
++
++func netflowRadiusCommand(ctx context.Context, args ...string) ([]byte, error) {
++    // Both programs are signed, embedded resources. No request values become code.
++    program := netflowRadiusTargets + "\n" + netflowRadiusRuntime
++    return exec.CommandContext(ctx, "/usr/bin/python3", append([]string{"-I", "-B", "-c", program}, args...)...).Output()
++}
++
++func runNetflowRadiusSync() error {
++    if os.Geteuid() != 0 {
++        return errors.New("NetFlow reconciliation requires root")
++    }
++    ctx, cancel := context.WithTimeout(context.Background(), 23*time.Second)
++    defer cancel()
++    out, err := netflowRadiusCommand(ctx, "sync")
++    if err != nil {
++        if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
++            return fmt.Errorf("NetFlow reconciliation: %s", exit.Stderr)
++        }
++        return errors.New("NetFlow reconciliation could not run")
++    }
++    if len(out) > 0 {
++        fmt.Print(string(out))
++    }
++    return nil
++}
++
++func (a *configAgent) inspectNetflowRadius(ctx context.Context, want *bool) (netflowRadiusView, error) {
++    args := []string{"inspect"}
++    if want != nil {
++        args = append(args, strconv.FormatBool(*want))
++    }
++    ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
++    defer cancel()
++    run := netflowRadiusCommand
++    if a.netflowRadiusInspect != nil {
++        run = a.netflowRadiusInspect
++    }
++    out, err := run(ctx, args...)
++    var v netflowRadiusView
++    if err != nil || json.Unmarshal(out, &v) != nil {
++        return v, errors.New("Cannot inspect the PPPoE NetFlow exporter")
++    }
++    return v, nil
++}
++
++func (a *configAgent) setupNetflowRadiusUnits(ctx context.Context) error {
++    units := []struct{ name, content string }{
++        {netflowRadiusService, netflowRadiusServiceText},
++        {netflowRadiusTimer, netflowRadiusTimerText},
++    }
++    var missing []string
++    for _, u := range units {
++        path := a.engine.path("/etc/systemd/system/" + u.name)
++        info, err := os.Lstat(path)
++        if os.IsNotExist(err) {
++            missing = append(missing, u.name)
++            continue
++        }
++        if err != nil || !info.Mode().IsRegular() {
++            return errors.New("NetFlow unit path is not a regular owned file")
++        }
++        b, err := os.ReadFile(path)
++        if err != nil || string(b) != u.content {
++            return errors.New("A foreign NetFlow reconciliation unit already exists")
++        }
++    }
++    if len(missing) == 0 {
++        return nil
++    }
++    var created []string
++    defer func() {
++        for _, path := range created {
++            _ = os.Remove(a.engine.path(path))
++        }
++    }()
++    for _, u := range units {
++        if slices.Contains(missing, u.name) {
++            path := "/etc/systemd/system/" + u.name
++            if err := a.engine.write(path, []byte(u.content), 0644); err != nil {
++                return err
++            }
++            created = append(created, path)
++        }
++    }
++    if _, err := a.engine.run(ctx, "systemctl", []string{"daemon-reload"}, ""); err != nil {
++        return errors.New("Cannot load the NetFlow reconciliation units")
++    }
++    created = nil
++    return nil
++}
++
++func (a *configAgent) applyNetflowRadius(ctx context.Context, reviewed netflowRadiusView, enabled bool) error {
++    previous, err := a.inspectNetflowRadius(ctx, nil)
++    if err != nil || !previous.Available {
++        return errors.New("NetFlow exporter is unavailable")
++    }
++    if a.addressState.Pending != nil || a.network.Pending != nil || a.routing.Pending != nil {
++        return errors.New("Confirm or roll back the pending network change first")
++    }
++    if err := a.setupNetflowRadiusUnits(ctx); err != nil {
++        return err
++    }
++    timer := func(ctx context.Context, on bool) error {
++        action := "disable"
++        if on {
++            action = "enable"
++        }
++        _, err := a.engine.run(ctx, "systemctl", []string{action, "--now", netflowRadiusTimer}, "")
++        return err
++    }
++    syncStart := func(ctx context.Context) error {
++        _, err := a.engine.run(ctx, "systemctl", []string{"start", netflowRadiusService}, "")
++        return err
++    }
++
++    state := filepath.Join(a.state, netflowRadiusState)
++    old, err := os.ReadFile(state)
++    if err != nil && !os.IsNotExist(err) {
++        return errors.New("Cannot read prior NetFlow settings")
++    }
++    data, _ := json.Marshal(struct{ Enabled bool `json:"enabled"` }{Enabled: enabled})
++    if err := atomicFile(state, data, 0600); err != nil {
++        return errors.New("Cannot save NetFlow settings")
++    }
++    restore := func() error {
++        rb, cancel := context.WithTimeout(context.Background(), 40*time.Second)
++        defer cancel()
++        if old == nil {
++            if err := atomicFile(state, []byte(`{"enabled":false}`), 0600); err != nil {
++                return err
++            }
++        } else if err := atomicFile(state, old, 0600); err != nil {
++            return err
++        }
++        if err := syncStart(rb); err != nil {
++            return err
++        }
++        if old == nil {
++            if err := os.Remove(state); err != nil {
++                return err
++            }
++        }
++        return timer(rb, previous.Enabled)
++    }
++    if err := syncStart(ctx); err == nil {
++        v, inspectErr := a.inspectNetflowRadius(ctx, nil)
++        if inspectErr == nil && v.Error == "" && v.Enabled == enabled &&
++            slices.Equal(slices.Sorted(slices.Values(v.Active)), slices.Sorted(slices.Values(reviewed.Targets))) {
++            if err := timer(ctx, enabled); err == nil {
++                return nil
++            }
++        }
++    }
++    if err := restore(); err != nil {
++        return errors.New("NetFlow update failed and restoration needs inspection")
++    }
++    return errors.New("NetFlow update could not be verified. The previous settings were restored")
++}
++
++func (a *configAgent) handleNetflowRadius(w http.ResponseWriter, r *http.Request) {
++    fail := func(status int, message string) {
++        responseJSON(w, status, map[string]string{"error": message})
++    }
++    if a.engine == nil {
++        fail(http.StatusServiceUnavailable, "Configuration service unavailable")
++        return
++    }
++    ctx := r.Context()
++    switch r.URL.Path {
++    case netflowRadiusPath:
++        if r.Method != http.MethodGet {
++            fail(http.StatusMethodNotAllowed, "GET required")
++            return
++        }
++        v, err := a.inspectNetflowRadius(ctx, nil)
++        if err != nil {
++            fail(http.StatusServiceUnavailable, err.Error())
++            return
++        }
++        v.Fingerprint = ""
++        responseJSON(w, http.StatusOK, v)
++    case netflowRadiusPath + "/review":
++        if r.Method != http.MethodPost {
++            fail(http.StatusMethodNotAllowed, "POST required")
++            return
++        }
++        var in struct{ Enabled *bool `json:"enabled"` }
++        if decodeConfig(w, r, &in) != nil || in.Enabled == nil {
++            fail(http.StatusBadRequest, "Choose whether to mirror NetFlow to active RADIUS servers")
++            return
++        }
++        v, err := a.inspectNetflowRadius(ctx, in.Enabled)
++        if err != nil {
++            fail(http.StatusServiceUnavailable, err.Error())
++            return
++        }
++        if v.Error != "" {
++            fail(http.StatusConflict, v.Error)
++            return
++        }
++        if !v.Available || v.Fingerprint == "" || len(v.Targets) == 0 {
++            fail(http.StatusConflict, "NetFlow exporter or active RADIUS targets are unavailable")
++            return
++        }
++        token := make([]byte, 32)
++        if _, err := rand.Read(token); err != nil {
++            fail(http.StatusInternalServerError, "Cannot create NetFlow review")
++            return
++        }
++        v.Token = hex.EncodeToString(token)
++        a.netflowRadiusPending = &netflowRadiusReview{
++            token: v.Token, caller: r.Header.Get("X-Config-Caller"), enabled: *in.Enabled,
++            fingerprint: v.Fingerprint, expires: time.Now().Add(5*time.Minute),
++        }
++        v.Fingerprint = ""
++        responseJSON(w, http.StatusOK, v)
++    case netflowRadiusPath + "/apply":
++        if r.Method != http.MethodPost {
++            fail(http.StatusMethodNotAllowed, "POST required")
++            return
++        }
++        var in struct{ Token string `json:"token"` }
++        if decodeConfig(w, r, &in) != nil {
++            fail(http.StatusBadRequest, "Invalid NetFlow confirmation")
++            return
++        }
++        p := a.netflowRadiusPending
++        if p == nil || in.Token != p.token || p.caller != r.Header.Get("X-Config-Caller") || time.Now().After(p.expires) {
++            fail(http.StatusConflict, "Review NetFlow collectors again before applying")
++            return
++        }
++        a.netflowRadiusPending = nil
++        // Finish a started apply or rollback even if the browser leaves the page.
++        ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
++        defer cancel()
++        v, err := a.inspectNetflowRadius(ctx, &p.enabled)
++        if err != nil || !v.Available || v.Error != "" || v.Fingerprint != p.fingerprint {
++            fail(http.StatusConflict, "Exporter or active RADIUS settings changed. Review again")
++            return
++        }
++        if err := a.applyNetflowRadius(ctx, v, p.enabled); err != nil {
++            fail(http.StatusConflict, err.Error())
++            return
++        }
++        current, err := a.inspectNetflowRadius(ctx, nil)
++        if err != nil {
++            fail(http.StatusServiceUnavailable, err.Error())
++            return
++        }
++        current.Fingerprint = ""
++        responseJSON(w, http.StatusOK, current)
++    default:
++        fail(http.StatusNotFound, "Unknown NetFlow operation")
++    }
++}
+--- /dev/null
++++ b/netflow_radius_runtime.py
+@@ -0,0 +1,351 @@
++"""Reconcile destinations on an already running, owned kernel NetFlow exporter."""
++
++import fcntl
++import hashlib
++import json
++import os
++import platform
++import re
++import stat
++import subprocess
++import sys
++import tempfile
++from contextlib import contextmanager
++from dataclasses import dataclass
++from pathlib import Path
++
++
++_MANIFEST = "114d2caafcd89d3e019fbdc5d324244065e1ab0cc9d5ef5dda9c0a48338fe458"
++_DESTINATION_BUFFER_SIZE = 256
++_DESTINATION = re.compile(r"([0-9.]+):([1-9][0-9]{0,4})@([0-9.]+)")
++_SOCKET = re.compile(
++    r"sock[0-9]+: (\S+), sndbuf [0-9]+, filled [0-9]+, peak [0-9]+; "
++    r"err: sndbuf reached ([0-9]+), connect ([0-9]+), cberr ([0-9]+), other ([0-9]+)"
++)
++
++
++class NetFlowRuntimeError(RuntimeError):
++    """A scoped error safe to show in the dashboard."""
++
++
++@dataclass(frozen=True)
++class _Collector:
++    host: str
++    port: int
++    source: str
++
++    @property
++    def display(self):
++        return f"{self.host}:{self.port}"
++
++    @property
++    def kernel(self):
++        return f"{self.display}@{self.source}"
++
++
++def _collector(value):
++    match = _DESTINATION.fullmatch(value) if isinstance(value, str) else None
++    if match is None:
++        raise NetFlowRuntimeError("Cannot verify the kernel NetFlow destination format")
++    host, port, source = match.groups()
++    port = int(port)
++    if port > 65535:
++        raise NetFlowRuntimeError("Invalid kernel NetFlow collector port")
++    return _Collector(_ipv4(host), port, _ipv4(source))
++
++
++def _collectors(values):
++    result = tuple(_collector(value) for value in values)
++    if not 1 <= len(result) <= MAX_RADIUS_SERVERS or len(set(result)) != len(result):
++        raise NetFlowRuntimeError("Cannot verify a distinct, bounded NetFlow destination list")
++    return result
++
++
++def _kernel_sockets(stats, check_connect=False):
++    if not re.search(r"\bProtocol version 9(?=\s|\(|$)", stats):
++        raise NetFlowRuntimeError("The existing kernel exporter is not using NetFlow v9")
++    sockets = []
++    for line in stats.splitlines():
++        line = line.strip()
++        if not line.startswith("sock"):
++            continue
++        match = _SOCKET.fullmatch(line)
++        if match is None:
++            raise NetFlowRuntimeError("Cannot verify the kernel NetFlow socket format")
++        if check_connect and int(match[3]):
++            raise NetFlowRuntimeError("A new kernel NetFlow collector socket could not connect")
++        sockets.append(match[1])
++    return _collectors(sockets)
++
++
++def _destination_bytes(collectors):
++    value = ",".join(c.kernel for c in collectors).encode("ascii")
++    if not value or len(value) >= _DESTINATION_BUFFER_SIZE:
++        raise NetFlowRuntimeError("The NetFlow destination list exceeds the kernel buffer")
++    return value + b"\n"
++
++
++def _read_bounded(path, limit):
++    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
++    with os.fdopen(fd, "rb") as stream:
++        if not stat.S_ISREG(os.fstat(fd).st_mode):
++            raise NetFlowRuntimeError("Cannot verify a NetFlow configuration file")
++        contents = stream.read(limit + 1)
++    if len(contents) > limit:
++        raise NetFlowRuntimeError("A NetFlow configuration file exceeds its size limit")
++    return contents
++
++
++def _read_json(path, limit, optional=False):
++    try:
++        value = json.loads(_read_bounded(path, limit))
++    except FileNotFoundError:
++        if optional:
++            return None
++        raise
++    except ValueError:
++        raise NetFlowRuntimeError("Cannot read a NetFlow or applied RADIUS state file") from None
++    if not isinstance(value, dict):
++        raise NetFlowRuntimeError("Cannot verify a NetFlow or applied RADIUS state file")
++    return value
++
++
++def _atomic_json(path, value):
++    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
++    try:
++        with os.fdopen(fd, "w", encoding="utf-8") as stream:
++            json.dump(value, stream, separators=(",", ":"))
++            stream.flush()
++            os.fsync(stream.fileno())
++        os.replace(temporary, path)
++        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
++        try:
++            os.fsync(dir_fd)
++        finally:
++            os.close(dir_fd)
++    finally:
++        Path(temporary).unlink(missing_ok=True)
++
++
++@dataclass(frozen=True)
++class _FlowSnapshot:
++    owner: dict
++    receipt: dict | None
++    active: tuple[_Collector, ...]
++    baseline: _Collector
++
++
++class NetFlowRuntime:
++    def __init__(self, state=Path("/var/lib/isp-dashboard-config"), root=Path("/")):
++        self.state = state
++        self.root = root
++        self.exporter = root / "run/fibernet-netflow"
++        self.owner = self.exporter / "kernel-owner.json"
++        self.receipt = self.exporter / "radius-fanout.json"
++        self.destination = root / "proc/sys/net/netflow/destination"
++        self.stats = root / "proc/net/stat/ipt_netflow"
++
++    def preference(self):
++        settings = _read_json(self.state / "netflow-radius.json", 1024, optional=True)
++        if settings is None:
++            return False
++        if settings.keys() != {"enabled"} or type(settings["enabled"]) is not bool:
++            raise NetFlowRuntimeError("Invalid saved NetFlow fan-out setting")
++        return settings["enabled"]
++
++    @contextmanager
++    def lock(self, writable):
++        path = self.exporter / "lifecycle.lock"
++        mode = os.O_RDWR if writable else os.O_RDONLY
++        fd = os.open(path, mode | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
++        try:
++            if not stat.S_ISREG(os.fstat(fd).st_mode):
++                raise NetFlowRuntimeError("Cannot verify the NetFlow exporter lifecycle lock")
++            try:
++                lock_type = fcntl.LOCK_EX if writable else fcntl.LOCK_SH
++                fcntl.flock(fd, lock_type | fcntl.LOCK_NB)
++            except BlockingIOError:
++                raise NetFlowRuntimeError("The NetFlow exporter is busy. Review again shortly.") from None
++            yield
++        finally:
++            os.close(fd)
++
++    def active(self, check_connect=False):
++        live = _collectors(re.split(r"[,;\s]+", _read_bounded(self.destination, 4096).decode().strip()))
++        sockets = _kernel_sockets(_read_bounded(self.stats, 65536).decode(), check_connect)
++        if set(live) != set(sockets):
++            raise NetFlowRuntimeError("Kernel NetFlow destinations do not match its active sockets")
++        return live
++
++    def snapshot(self):
++        boot_id = _read_bounded(self.root / "proc/sys/kernel/random/boot_id", 128).decode().strip()
++        owner = _read_json(self.owner, 4096)
++        if (not boot_id or owner.get("boot_id") != boot_id or owner.get("artifact_manifest") != _MANIFEST
++                or any(owner.get(key) is not True for key in ("chain", "jump", "module_loaded"))
++                or not (self.root / "sys/module/ipt_NETFLOW").is_dir()):
++            raise NetFlowRuntimeError("The running NetFlow exporter ownership could not be verified")
++        manifest = self.root / "opt/fibernet-netflow/kernel" / platform.release() / "manifest.json"
++        if hashlib.sha256(_read_bounded(manifest, 65536)).hexdigest() != _MANIFEST:
++            raise NetFlowRuntimeError("The reviewed kernel NetFlow artifact has changed")
++        active = self.active()
++        owned = _collector(owner.get("destination"))
++        if owned not in active:
++            raise NetFlowRuntimeError("The NetFlow owner destination is missing from the active sockets")
++        config = _read_json(self.root / "etc/fibernet-netflow/kernel.json", 16384)
++        baseline_port = config.get("port")
++        if type(baseline_port) is not int or not 1 <= baseline_port <= 65535:
++            raise NetFlowRuntimeError("Invalid saved NetFlow exporter port")
++        baseline = _Collector(_ipv4(config.get("collector")), baseline_port, owned.source)
++        if any(c.source != baseline.source or c.port != baseline.port for c in active):
++            raise NetFlowRuntimeError("The NetFlow source address or port has changed")
++        receipt = _read_json(self.receipt, 4096, optional=True)
++        if receipt is not None and receipt.get("boot_id") != boot_id:
++            raise NetFlowRuntimeError("The NetFlow fan-out ownership record is stale")
++        if receipt is not None:
++            recorded = receipt.get("applied")
++            if not isinstance(recorded, list) or receipt.get("baseline") != baseline.kernel:
++                raise NetFlowRuntimeError("The NetFlow fan-out ownership record has changed")
++            recorded = _collectors(recorded)
++        if active != (baseline,) and (receipt is None or set(recorded) != set(active)):
++            raise NetFlowRuntimeError("The active NetFlow collector list is not owned by this dashboard")
++        return _FlowSnapshot(owner, receipt, active, baseline)
++
++    def applied_targets(self, snapshot, enabled):
++        baseline = snapshot.baseline
++        if not enabled:
++            return (baseline,)
++        pending = self.state / "nas-reload-pending.json"
++        if pending.is_symlink() or pending.exists():
++            raise NetFlowRuntimeError("A NAS activation is in progress or needs recovery")
++        pppoe = _read_json(self.state / "pppoe.json", 2 << 20)
++        commit = _read_json(self.state / "radius-sequential/committed.json", 256 << 10, optional=True)
++
++        def read_config(server_id):
++            path = self.root / f"etc/accel-ppp/servers/{server_id}/accel-ppp.conf"
++            return _read_bounded(path, 128 << 10).decode("utf-8")
++
++        radius = resolve_applied_radius_targets(pppoe, read_config, sequential_commit=commit,
++                                                nas_reload_pending=pending.is_symlink() or pending.exists())
++        if radius is None:
++            raise NetFlowRuntimeError("No applied RADIUS collector list is available")
++        if radius.nas_ip != baseline.source:
++            raise NetFlowRuntimeError("The applied RADIUS NAS IP differs from the existing NetFlow source IP")
++        targets = tuple(_Collector(host, baseline.port, baseline.source) for host in radius.hosts)
++        _destination_bytes(targets)
++        return targets
++
++    def check_routes(self, targets):
++        for collector in targets:
++            try:
++                cmd = ["/usr/sbin/ip", "-j", "-4", "route", "get", collector.host,
++                       "from", collector.source, "ipproto", "udp", "dport", str(collector.port)]
++                response = subprocess.check_output(cmd, text=True, timeout=2, stderr=subprocess.DEVNULL)
++                routes = json.loads(response)
++            except (OSError, ValueError, subprocess.SubprocessError):
++                routes = []
++            if (not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict)
++                    or not routes[0].get("dev") or routes[0].get("dev") == "lo"
++                    or routes[0].get("type", "unicast") != "unicast"
++                    or routes[0].get("from", collector.source) != collector.source):
++                raise NetFlowRuntimeError(f"No valid NetFlow route from the NAS to {collector.display}")
++
++    def write_destination(self, collectors):
++        value = _destination_bytes(collectors)
++        fd = os.open(self.destination, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
++        try:
++            if os.write(fd, value) != len(value):
++                raise NetFlowRuntimeError("Incomplete write to the kernel NetFlow destination list")
++        finally:
++            os.close(fd)
++
++    def inspect(self, requested=None):
++        view = {"enabled": False, "available": False, "active": [], "targets": [], "fingerprint": ""}
++        try:
++            view["enabled"] = self.preference()
++            enabled = view["enabled"] if requested is None else requested
++            with self.lock(writable=False):
++                snapshot = self.snapshot()
++                view["active"] = [c.display for c in snapshot.active]
++                view["available"] = True
++                targets = self.applied_targets(snapshot, enabled)
++                view["targets"] = [c.display for c in targets]
++                if requested is not None:
++                    self.check_routes(targets)
++                evidence = [snapshot.owner, snapshot.receipt, [c.kernel for c in snapshot.active],
++                            snapshot.baseline.kernel, [c.kernel for c in targets], view["enabled"], enabled]
++                view["fingerprint"] = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
++        except (NetFlowRuntimeError, RadiusTargetError, OSError, UnicodeError) as error:
++            view["error"] = _safe_error(error)
++        return view
++
++    def sync(self):
++        with self.lock(writable=True):
++            enabled = self.preference()
++            snapshot = self.snapshot()
++            targets = self.applied_targets(snapshot, enabled)
++            if set(targets) == set(snapshot.active):
++                return False
++            self.check_routes(targets)
++            if self.preference() != enabled or self.applied_targets(snapshot, enabled) != targets:
++                raise NetFlowRuntimeError("Applied RADIUS settings changed during the NetFlow review")
++            if self.snapshot() != snapshot:
++                raise NetFlowRuntimeError("Active NetFlow destinations changed during the review")
++
++            try:
++                self.write_destination(targets)
++                if set(self.active(check_connect=True)) != set(targets):
++                    raise NetFlowRuntimeError("The kernel did not connect the requested NetFlow destinations")
++                if self.preference() != enabled or self.applied_targets(snapshot, enabled) != targets:
++                    raise NetFlowRuntimeError("Applied RADIUS settings changed during the NetFlow update")
++                new_owner = dict(snapshot.owner, destination=targets[0].kernel)
++                _atomic_json(self.owner, new_owner)
++                _atomic_json(self.receipt, {"boot_id": new_owner["boot_id"], "baseline": snapshot.baseline.kernel,
++                                            "applied": [collector.kernel for collector in targets]})
++            except (NetFlowRuntimeError, RadiusTargetError, OSError, UnicodeError) as error:
++                try:
++                    try:
++                        untouched = set(self.active()) == set(snapshot.active)
++                    except (NetFlowRuntimeError, RadiusTargetError, OSError, UnicodeError):
++                        untouched = False
++                    if not untouched:
++                        self.write_destination(snapshot.active)
++                    if set(self.active()) != set(snapshot.active):
++                        raise NetFlowRuntimeError("Cannot verify the restored NetFlow sockets")
++                    if _read_json(self.owner, 4096, optional=True) != snapshot.owner:
++                        _atomic_json(self.owner, snapshot.owner)
++                    if snapshot.receipt is None:
++                        self.receipt.unlink(missing_ok=True)
++                    elif _read_json(self.receipt, 4096, optional=True) != snapshot.receipt:
++                        _atomic_json(self.receipt, snapshot.receipt)
++                except (NetFlowRuntimeError, RadiusTargetError, OSError, UnicodeError):
++                    raise NetFlowRuntimeError("NetFlow destination rollback could not be verified. Inspect the exporter.") from None
++                raise NetFlowRuntimeError(f"{_safe_error(error)}. Restored the previous NetFlow destinations.") from None
++        return True
++
++
++def _safe_error(error):
++    if isinstance(error, (NetFlowRuntimeError, RadiusTargetError)):
++        return str(error)
++    return "Cannot read or update the owned kernel NetFlow exporter"
++
++
++def _main():
++    if os.geteuid() != 0:
++        raise SystemExit("Root is required for the NetFlow exporter helper")
++    args = sys.argv[1:]
++    runtime = NetFlowRuntime()
++    if args in (["inspect"], ["inspect", "true"], ["inspect", "false"]):
++        requested = args[1] == "true" if len(args) == 2 else None
++        print(json.dumps(runtime.inspect(requested), separators=(",", ":")))
++        return
++    if args != ["sync"]:
++        raise SystemExit("Use inspect [true|false] or sync")
++    try:
++        if runtime.sync():
++            print("NetFlow collector destinations updated")
++    except (NetFlowRuntimeError, RadiusTargetError, OSError, UnicodeError) as error:
++        raise SystemExit(_safe_error(error)) from None
++
++
++if __name__ == "__main__":
++    _main()
+--- a/ppp_activation_timeout.go
++++ b/ppp_activation_timeout.go
+@@ -9,6 +9,9 @@
+ // Only canonical, managed PPPoE stop/restart jobs need a longer wait. Other
+ // commands keep their existing short deadline and the caller deadline still wins.
+ func fixedCommandBudget(name string, args []string) time.Duration {
++	if name == "systemctl" && len(args) == 2 && args[0] == "start" && args[1] == netflowRadiusService {
++		return 30 * time.Second
++	}
+ 	if name == "systemctl" && len(args) == 2 && (args[0] == "stop" || args[0] == "restart") {
+ 		id, e := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(args[1], "isp-pppoe-server-"), ".service"))
+ 		if e == nil && id >= 1 && id <= maxPPPServers && args[1] == pppUnitName(id) {
+--- /dev/null
++++ b/ppp_netflow.ts
+@@ -0,0 +1,160 @@
++type PPPNetflowView = {
++ available: boolean;
++ enabled: boolean;
++ active: string[];
++ targets: string[];
++ token?: string;
++ status?: string;
++ error?: string;
++};
++
++const pppNetflowEndpoint = '/api/pppoe/netflow';
++const pppNetflowSection = document.createElement('section');
++pppNetflowSection.className = 'panel';
++pppNetflowSection.innerHTML = `
++ <h3>NetFlow collectors</h3>
++ <p>Current UDP destinations <strong id="ppp-netflow-active">—</strong></p>
++ <div class="setup-actions">
++  <label class="confirm-check"><input id="ppp-netflow-enable" type="checkbox" disabled> Send to all active RADIUS servers</label>
++  <button type="button" id="ppp-netflow-reload">Refresh</button>
++  <button type="button" id="ppp-netflow-review" disabled>Review NetFlow</button>
++ </div>
++ <p id="ppp-netflow-status" role="status"></p>
++`;
++byId('pppoe-connection-view').append(pppNetflowSection);
++
++const pppNetflowDialog = document.createElement('dialog');
++pppNetflowDialog.setAttribute('aria-labelledby', 'ppp-netflow-title');
++pppNetflowDialog.innerHTML = `
++ <h2 id="ppp-netflow-title">Review NetFlow destinations</h2>
++ <p id="ppp-netflow-review-note"></p>
++ <ul id="ppp-netflow-targets"></ul>
++ <p id="ppp-netflow-apply-status" role="status"></p>
++ <div class="setup-actions">
++  <button type="button" id="ppp-netflow-cancel">Cancel</button>
++  <button type="button" id="ppp-netflow-confirm" disabled>Apply NetFlow destinations</button>
++ </div>
++`;
++document.body.append(pppNetflowDialog);
++
++const pppNetflowEnable = byId('ppp-netflow-enable') as HTMLInputElement;
++const pppNetflowReviewButton = byId('ppp-netflow-review') as HTMLButtonElement;
++const pppNetflowReloadButton = byId('ppp-netflow-reload') as HTMLButtonElement;
++const pppNetflowCancelButton = byId('ppp-netflow-cancel') as HTMLButtonElement;
++const pppNetflowConfirmButton = byId('ppp-netflow-confirm') as HTMLButtonElement;
++let pppNetflowView: PPPNetflowView | null = null;
++let pppNetflowPlan: PPPNetflowView | null = null;
++let pppNetflowRead: AbortController | null = null;
++let pppNetflowApplying = false;
++
++function pppNetflowVisible() {
++ return dashboardCanCollect() && selectedDashboardTab === 'pppoe' && !byId('pppoe-connection-view').hidden;
++}
++
++function setPPPNetflowControls() {
++ const busy = !!pppNetflowRead || pppNetflowApplying;
++ pppNetflowEnable.disabled = busy || !pppNetflowView?.available;
++ pppNetflowReviewButton.disabled = pppNetflowEnable.disabled;
++ pppNetflowReloadButton.disabled = busy;
++ pppNetflowConfirmButton.disabled = pppNetflowApplying || !pppNetflowPlan?.token;
++ pppNetflowCancelButton.disabled = pppNetflowApplying;
++ pppNetflowSection.setAttribute('aria-busy', String(busy));
++}
++
++function renderPPPNetflow(view: PPPNetflowView) {
++ pppNetflowView = view;
++ pppNetflowEnable.checked = view.enabled;
++ put('ppp-netflow-active', view.active?.join(', ') || '—');
++ put('ppp-netflow-status', view.error || view.status || (
++  !view.available ? 'The managed NetFlow exporter is unavailable.' :
++  view.enabled ? 'NetFlow follows active RADIUS settings.' : 'Using the original collector.'
++ ));
++ setPPPNetflowControls();
++}
++
++function pausePPPNetflow() {
++ pppNetflowRead?.abort();
++ pppNetflowRead = null;
++ if (!pppNetflowApplying) {
++  pppNetflowPlan = null;
++  if (pppNetflowDialog.open) pppNetflowDialog.close();
++ }
++ setPPPNetflowControls();
++}
++
++async function loadPPPNetflow(review = false) {
++ if (!pppNetflowVisible() || pppNetflowRead || pppNetflowApplying) return;
++ if (review && !pppNetflowView?.available) return;
++ const controller = new AbortController();
++ pppNetflowRead = controller;
++ setPPPNetflowControls();
++ put('ppp-netflow-status', review ? 'Preparing NetFlow review…' : 'Loading NetFlow destinations…');
++ try {
++  const view = await configRequest<PPPNetflowView>(
++   pppNetflowEndpoint + (review ? '/review' : ''),
++   review ? {enabled: pppNetflowEnable.checked} : undefined,
++   controller.signal
++  );
++  if (controller.signal.aborted || !pppNetflowVisible()) return;
++  if (!review) {
++   renderPPPNetflow(view);
++   return;
++  }
++  if (!view.available || !view.token || !view.targets?.length) {
++   throw Error(view.error || 'A destination review is unavailable. Refresh and try again.');
++  }
++  pppNetflowPlan = view;
++  put('ppp-netflow-review-note', pppNetflowEnable.checked ?
++   'The exporter will send the same flow records to each destination. Confirm the collectors are ready to receive them.' :
++   'The exporter will return to its original collector.');
++  byId('ppp-netflow-targets').replaceChildren(...view.targets.map(target => text('li', target)));
++  put('ppp-netflow-apply-status', '');
++  put('ppp-netflow-status', 'Review ready.');
++  pppNetflowDialog.showModal();
++ } catch (error) {
++  if (!controller.signal.aborted && pppNetflowVisible() && !dashboardIsPause(error)) {
++   if (!review) pppNetflowView = null;
++   put('ppp-netflow-status', (error as Error).message);
++  }
++ } finally {
++  if (pppNetflowRead === controller) {
++   pppNetflowRead = null;
++   setPPPNetflowControls();
++  }
++ }
++}
++
++async function applyPPPNetflow() {
++ const plan = pppNetflowPlan;
++ if (pppNetflowApplying || !plan?.token || !pppNetflowVisible()) return;
++ pppNetflowApplying = true;
++ setPPPNetflowControls();
++ put('ppp-netflow-apply-status', 'Applying reviewed NetFlow destinations…');
++ try {
++  const view = await configRequest<PPPNetflowView>(pppNetflowEndpoint + '/apply', {token: plan.token});
++  if (view.error) throw Error(view.error);
++  renderPPPNetflow(view);
++  pppNetflowDialog.close();
++ } catch (error) {
++  const message = (error as Error).message;
++  put('ppp-netflow-apply-status', message);
++  put('ppp-netflow-status', message);
++  if (!pppNetflowVisible()) pppNetflowDialog.close();
++ } finally {
++  pppNetflowPlan = null;
++  pppNetflowApplying = false;
++  setPPPNetflowControls();
++ }
++}
++
++pppNetflowReloadButton.addEventListener('click', () => void loadPPPNetflow());
++pppNetflowReviewButton.addEventListener('click', () => void loadPPPNetflow(true));
++pppNetflowConfirmButton.addEventListener('click', () => void applyPPPNetflow());
++pppNetflowCancelButton.addEventListener('click', () => pppNetflowDialog.close());
++pppNetflowDialog.addEventListener('cancel', event => {
++ if (pppNetflowApplying) event.preventDefault();
++});
++pppNetflowDialog.addEventListener('close', () => {
++ pppNetflowPlan = null;
++ setPPPNetflowControls();
++});
+--- a/ppp_radius_backups.ts
++++ b/ppp_radius_backups.ts
+@@ -2,7 +2,7 @@
+ let radiusBackupDraft:RadiusBackup[]=[],radiusBackupEditing=-1,radiusBackupBusy=true;
+ const radiusBackupBox=document.createElement('section');
+ radiusBackupBox.className='panel';
+-radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. Adding a backup does not copy databases or change NetFlow destinations. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
++radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. NetFlow can mirror traffic records to active RADIUS servers when enabled below. RADIUS database replication is configured separately. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
+ byId('pppoe-connection-view').append(radiusBackupBox);
+ const radiusBackupDialog=document.createElement('dialog');
+ radiusBackupDialog.id='radius-backup-dialog';
+--- a/pppoe.ts
++++ b/pppoe.ts
+@@ -78,7 +78,7 @@
+ pppUserForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy||!pppReady)return;pppSetBusy(true);try{pppView=await configRequest<PPPView>('/api/pppoe/save-user',{revision:pppView.revision,user:{server:0,username:userField('username').value.trim(),password:userField('password').value,enabled:(userField('enabled') as HTMLInputElement).checked}});userField('password').value='';pppUserForm.hidden=true;renderPPPView();byId('pppoe-new-user').focus();put('pppoe-status','Local account saved for all PPPoE servers. Enabled accounts authenticate locally; disabled accounts use RADIUS when configured.')}catch(e){pppError(e,pppUserForm)}finally{pppSetBusy(false)}});
+ serverField('service_mode').addEventListener('change',pppServiceMode);
+ serverField('interface').addEventListener('change',()=>renderPPPInterfaces());
+-function showPPPView(name:string){pppOptionToolbar.hidden=!pppSettingTabs.includes(name);if(!pppOptionToolbar.hidden)renderPPPOptionPicker();for(const key of ['servers','users',...pppSettingTabs]){const active=key===name;byId('pppoe-'+key+'-tab').setAttribute('aria-selected',String(active));byId('pppoe-'+key+'-tab').setAttribute('tabindex',active?'0':'-1');byId('pppoe-'+key+'-view').hidden=!active}}for(const key of ['servers','users']){const tab=byId('pppoe-'+key+'-tab');tab.addEventListener('click',()=>showPPPView(key));tab.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const keys=['servers','users',...pppSettingTabs],index=keys.indexOf(key);const name=e.key==='Home'?keys[0]:e.key==='End'?keys[keys.length-1]:keys[(index+(e.key==='ArrowRight'?1:keys.length-1))%keys.length];showPPPView(name);byId('pppoe-'+name+'-tab').focus()}})}
++function showPPPView(name:string){pppOptionToolbar.hidden=!pppSettingTabs.includes(name);if(!pppOptionToolbar.hidden)renderPPPOptionPicker();for(const key of ['servers','users',...pppSettingTabs]){const active=key===name;byId('pppoe-'+key+'-tab').setAttribute('aria-selected',String(active));byId('pppoe-'+key+'-tab').setAttribute('tabindex',active?'0':'-1');byId('pppoe-'+key+'-view').hidden=!active}if(name==='connection'){if(typeof loadPPPNetflow==='function')void loadPPPNetflow()}else if(typeof pausePPPNetflow==='function')pausePPPNetflow()}for(const key of ['servers','users']){const tab=byId('pppoe-'+key+'-tab');tab.addEventListener('click',()=>showPPPView(key));tab.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const keys=['servers','users',...pppSettingTabs],index=keys.indexOf(key);const name=e.key==='Home'?keys[0]:e.key==='End'?keys[keys.length-1]:keys[(index+(e.key==='ArrowRight'?1:keys.length-1))%keys.length];showPPPView(name);byId('pppoe-'+name+'-tab').focus()}})}
+ function pppReviewRequest(value:unknown){
+  const id=typeof value==='number'?value:typeof value==='string'&&/^(?:0|[1-9][0-9]?)$/.test(value)?Number(value):Number.NaN;
+  if(!pppReady||!Number.isInteger(id)||id<0||id>pppServerCapacity||(id>0&&!pppView.servers.some(server=>server.id===id)))throw Error('Choose a saved PPPoE server. Reload the PPPoE tab and try Review again.');
+--- /dev/null
++++ b/radius_targets.py
+@@ -0,0 +1,193 @@
++"""Resolve NetFlow destinations from applied, managed Accel-PPP configurations."""
++
++from dataclasses import dataclass
++from ipaddress import IPv4Address
++
++
++MAX_PPP_SERVERS = 128
++MAX_RADIUS_SERVERS = 8
++
++
++class RadiusTargetError(ValueError):
++    """There is no unambiguous applied target list. Keep the current feed."""
++
++
++@dataclass(frozen=True)
++class AppliedRadiusTargets:
++    nas_ip: str
++    hosts: tuple[str, ...]
++
++
++@dataclass(frozen=True)
++class _SequentialTargets:
++    targets: AppliedRadiusTargets
++    nas_id: str
++    auth_port: int
++    acct_port: int
++
++
++def _ipv4(value):
++    if not isinstance(value, str):
++        raise RadiusTargetError("Expected a unicast IPv4 address")
++    try:
++        address = IPv4Address(value)
++    except ValueError:
++        raise RadiusTargetError("Expected a unicast IPv4 address") from None
++    if (address.is_unspecified or address.is_multicast or address.is_loopback
++            or address.is_link_local or address.is_reserved):
++        raise RadiusTargetError("Expected a unicast IPv4 address")
++    return str(address)
++
++
++def _targets(nas_ip, hosts):
++    nas_ip = _ipv4(nas_ip)
++    hosts = tuple(_ipv4(host) for host in hosts)
++    if (not 1 <= len(hosts) <= MAX_RADIUS_SERVERS or len(set(hosts)) != len(hosts)
++            or nas_ip in hosts):
++        raise RadiusTargetError("Applied RADIUS collectors must be distinct from one another and the NAS")
++    return AppliedRadiusTargets(nas_ip, hosts)
++
++
++def _sequential_targets(receipt):
++    if receipt is None:
++        return None
++    if not isinstance(receipt, dict) or receipt.get("Phase") != "active":
++        raise RadiusTargetError("Sequential RADIUS activation is incomplete")
++    config = receipt.get("Config")
++    if not isinstance(config, dict) or type(config.get("schema")) is not int or config["schema"] != 1:
++        raise RadiusTargetError("Cannot verify the sequential RADIUS receipt")
++    upstreams = config.get("upstreams")
++    if (not isinstance(upstreams, list) or not 1 <= len(upstreams) <= MAX_RADIUS_SERVERS
++            or any(not isinstance(upstream, dict) for upstream in upstreams)):
++        raise RadiusTargetError("Cannot verify the committed RADIUS upstreams")
++    nas_id = config.get("nas_id")
++    if not isinstance(nas_id, str) or not nas_id or len(nas_id) > 64:
++        raise RadiusTargetError("Cannot verify the committed NAS identifier")
++    port_pairs = []
++    for upstream in upstreams:
++        ports = (upstream.get("auth_port"), upstream.get("acct_port"))
++        if any(type(port) is not int or not 1024 <= port <= 65535 for port in ports):
++            raise RadiusTargetError("Cannot verify committed RADIUS ports")
++        port_pairs.append(ports)
++    if len(set(port_pairs)) != 1:
++        raise RadiusTargetError("Committed RADIUS ports disagree")
++    auth_port, acct_port = port_pairs[0]
++    targets = _targets(config.get("nas_ip"), (upstream.get("host") for upstream in upstreams))
++    return _SequentialTargets(targets, nas_id, auth_port, acct_port)
++
++
++def _read_relevant_sections(config):
++    if not isinstance(config, str) or not config or len(config) >= 128 << 10 or "\x00" in config:
++        raise RadiusTargetError("Cannot read a complete applied PPPoE configuration")
++    fields = {
++        "cli": {"tcp"},
++        "radius": {"bind", "nas-ip-address", "nas-identifier", "server"},
++        "dashboard-radius": {"shared", "sequential", "sequential-upstreams",
++                             "sequential-auth-port", "sequential-acct-port"},
++    }
++    values = {}
++    radius_module = False
++    section = ""
++    for raw_line in config.splitlines():
++        line = raw_line.strip()
++        if not line or line.startswith(("#", ";")):
++            continue
++        if line.startswith("[") and line.endswith("]"):
++            section = line[1:-1]
++            if section == "modules" or section in fields:
++                if section in values:
++                    raise RadiusTargetError("Applied PPPoE configuration has repeated sections")
++                values[section] = {}
++            continue
++        if section == "modules":
++            radius_module |= line.rsplit("/", 1)[-1] in {"radius", "libradius.so", "libradius-dashboard.so"}
++        key, _, value = line.partition("=")
++        key = key.strip()
++        if key not in fields.get(section, ()):
++            continue
++        value = value.strip()
++        if key == "server":
++            values[section].setdefault(key, []).append(value)
++        elif key in values[section]:
++            raise RadiusTargetError("Applied PPPoE configuration has repeated RADIUS or CLI settings")
++        else:
++            values[section][key] = value
++    return values, radius_module
++
++
++def _targets_from_config(config, server_id, committed):
++    values, radius_module = _read_relevant_sections(config)
++    if values.get("cli", {}).get("tcp") != f"127.0.0.1:{2000 + server_id}" or "modules" not in values:
++        raise RadiusTargetError("Applied PPPoE configuration identity could not be verified")
++    radius = values.get("radius")
++    metadata = values.get("dashboard-radius", {})
++    if radius is None and not radius_module and not metadata:
++        return None
++    if radius is None or not radius_module:
++        raise RadiusTargetError("Applied PPPoE configuration has incomplete RADIUS settings")
++    nas = _ipv4(radius.get("nas-ip-address"))
++    if radius.get("bind", nas) != nas:
++        raise RadiusTargetError("Applied RADIUS bind does not match the NAS address")
++    entries = [entry.split(",") for entry in radius.get("server", [])]
++    if any(len(entry) < 2 or not entry[1] for entry in entries):
++        raise RadiusTargetError("Applied RADIUS server entry is invalid")
++    if metadata.get("sequential") != "1":
++        if committed is not None or any(key.startswith("sequential") for key in metadata):
++            raise RadiusTargetError("Applied PPPoE RADIUS mode does not match its commit")
++        return _targets(nas, (entry[0] for entry in entries))
++
++    if committed is None or metadata.get("shared") != "1":
++        raise RadiusTargetError("Sequential RADIUS has no verified active commit")
++    configured = _targets(nas, metadata.get("sequential-upstreams", "").split(","))
++    auth_port = 40000 + 2 * server_id
++    proxy_options = {f"auth-port={auth_port}", f"acct-port={auth_port + 1}"}
++    if (configured != committed.targets or radius.get("nas-identifier") != committed.nas_id
++            or metadata.get("sequential-auth-port") != str(committed.auth_port)
++            or metadata.get("sequential-acct-port") != str(committed.acct_port)
++            or len(entries) != 1 or entries[0][0] != nas
++            or len(entries[0]) != 4 or set(entries[0][2:]) != proxy_options):
++        raise RadiusTargetError("Applied sequential RADIUS configuration disagrees with its commit")
++    return configured
++
++
++def resolve_applied_radius_targets(pppoe_state, read_config, *, sequential_commit=None,
++                                   nas_reload_pending=False):
++    """Return ordered destinations, or None when no applied RADIUS exists.
++
++    The caller provides protected config text for each active managed server ID.
++    It must keep the existing exporter settings on None or on an error. The
++    saved common options, pending revisions and any passwords are ignored.
++    """
++    if nas_reload_pending:
++        raise RadiusTargetError("A NAS activation is in progress or needs recovery")
++    committed = _sequential_targets(sequential_commit)
++    servers = pppoe_state.get("servers") if isinstance(pppoe_state, dict) else None
++    if not isinstance(servers, list) or len(servers) > MAX_PPP_SERVERS:
++        raise RadiusTargetError("Cannot verify the applied PPPoE inventory")
++    current = None
++    seen = set()
++    for server in servers:
++        if not isinstance(server, dict):
++            raise RadiusTargetError("Cannot verify an applied PPPoE inventory entry")
++        server_id = server.get("id")
++        applied = server.get("applied_revision")
++        disabled = server.get("disabled")
++        if (type(server_id) is not int or not 1 <= server_id <= MAX_PPP_SERVERS or server_id in seen
++                or type(applied) is not int or applied < 0 or type(disabled) is not bool):
++            raise RadiusTargetError("Cannot verify an applied PPPoE inventory entry")
++        seen.add(server_id)
++        if disabled or applied == 0:
++            continue
++        try:
++            config = read_config(server_id)
++        except (OSError, UnicodeError):
++            raise RadiusTargetError(f"Cannot read applied PPPoE server {server_id}") from None
++        targets = _targets_from_config(config, server_id, committed)
++        if targets is None:
++            continue
++        if current is not None and current != targets:
++            raise RadiusTargetError("Applied PPPoE servers disagree on the RADIUS collector list or NAS address")
++        current = targets
++    if current is None and committed is not None:
++        raise RadiusTargetError("Sequential RADIUS commit has no matching applied PPPoE configuration")
++    return current
+--- a/settings.ts
++++ b/settings.ts
+@@ -15,7 +15,7 @@
+  if(name!=='radius_log'&&typeof pauseRadiusLog==='function')pauseRadiusLog();
+  if(name!=='updates'&&typeof pauseUpdates==='function')pauseUpdates();
+  if(name!=='torch')closeInterfaceTorch();
+- if(!sidebarKeys.includes(name))name='overview';selectedDashboardTab=name;if(name!=='active_users')closeSubscriberAction();if(name!=='radius_attributes'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();
++ if(!sidebarKeys.includes(name))name='overview';selectedDashboardTab=name;if(name!=='pppoe'&&typeof pausePPPNetflow==='function')pausePPPNetflow();if(name!=='active_users')closeSubscriberAction();if(name!=='radius_attributes'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();
+  try{localStorage.setItem('gateway-active-tab',name)}catch{}
+  for(const key of sidebarKeys){const active=key===name;byId(key+'-tab').setAttribute('aria-selected',String(active));byId(key+'-tab').setAttribute('tabindex',active?'0':'-1');byId(key+'-panel').hidden=!active}
+  byId('setup-panel').hidden=name==='radius_log'||['updates','overview','active_users','ethernet','vlan_manager','interfaces','pppoe','ip','routes','qos','tuning','radius_attributes','wireos','torch'].includes(name);
+@@ -41,6 +41,7 @@
+   if(full)work.push(loadIP());
+   else {work.push(loadIPAddresses(),summary(),loadVLANs());if(!ipPoolsReady)work.push(loadIPPools());if(!addressListsReady)work.push(loadAddressLists());if(!pppReady)work.push(loadPPP())}
+  }else if(name==='pppoe'){
++  if(typeof loadPPPNetflow==='function')work.push(loadPPPNetflow());
+   work.push(summary(),loadVLANs());if(full||!pppReady)work.push(loadPPP());if(full||!ipPoolsReady)work.push(loadIPPools());if(full||!pppDefaultsReady)work.push(loadPPPDefaults());
+  }else if(full&&(name==='vlan_manager'||name==='interfaces'))work.push(summary(),loadVLANs());
+  else if(full&&name==='ethernet')work.push(summary());
+--- a/web/app.js
++++ b/web/app.js
+@@ -28,7 +28,7 @@
+  if(path==='/api/subscriber/action')return ['ping','torch'].includes(String((body                    )?.action));
+  return path.endsWith('/preview')||path.endsWith('/preview-all')||[
+   '/api/shaper/groups/resolve','/api/shaper/status','/api/shaper/traffic','/api/interfaces/details','/api/tuning/inspect',
+-  '/api/pppoe/status','/api/pppoe/diagnostics','/api/ip/address-lists/detail',
++  '/api/pppoe/netflow/review','/api/pppoe/status','/api/pppoe/diagnostics','/api/ip/address-lists/detail',
+   '/api/radius-services/fetch','/api/radius-services/live/results'
+  ].includes(path);
+ }
+@@ -51,6 +51,7 @@
+  }
+ }
+ function dashboardStopCollection(){
++ if(typeof pausePPPNetflow==='function')pausePPPNetflow();
+  if(typeof pauseRadiusLog==='function')pauseRadiusLog();
+  if(typeof pauseUpdates==='function')pauseUpdates();window.dispatchEvent(new Event("isp-torch-stop"));
+  if(typeof pauseQOSGroups==='function')pauseQOSGroups();
+@@ -469,7 +470,7 @@
+  if(name!=='radius_log'&&typeof pauseRadiusLog==='function')pauseRadiusLog();
+  if(name!=='updates')pauseUpdates();
+  if(name!=='torch')closeInterfaceTorch();
+- if(!sidebarKeys.includes(name))name='overview';if(name!==selectedDashboardTab){dashboardTabEpoch++;dashboardTabController.abort(new DashboardPausedError());dashboardTabController=new AbortController()}selectedDashboardTab=name;stopNetworkPolling();stopRadiusPolling();if(dashboardCanCollect()){startNetworkPolling();startRadiusPolling()}if(name!=='asn_refresh'&&typeof pauseASNRefresh==='function')pauseASNRefresh();if(name!=='active_users'){closeSubscriberAction();stopSubscriberMetrics()}if(name!=='qos_groups'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();if(name!=='qos_groups'&&typeof pauseQOSGroups==='function')pauseQOSGroups();
++ if(!sidebarKeys.includes(name))name='overview';if(name!==selectedDashboardTab){dashboardTabEpoch++;dashboardTabController.abort(new DashboardPausedError());dashboardTabController=new AbortController()}selectedDashboardTab=name;if(name!=='pppoe'&&typeof pausePPPNetflow==='function')pausePPPNetflow();stopNetworkPolling();stopRadiusPolling();if(dashboardCanCollect()){startNetworkPolling();startRadiusPolling()}if(name!=='asn_refresh'&&typeof pauseASNRefresh==='function')pauseASNRefresh();if(name!=='active_users'){closeSubscriberAction();stopSubscriberMetrics()}if(name!=='qos_groups'&&typeof pauseDestinationGroups==='function')pauseDestinationGroups();if(name!=='qos_groups'&&typeof pauseQOSGroups==='function')pauseQOSGroups();
+  try{localStorage.setItem('gateway-active-tab',name)}catch{}
+  for(const key of sidebarKeys){const active=key===name;byId(key+'-tab').setAttribute('aria-selected',String(active));byId(key+'-tab').setAttribute('tabindex',active?'0':'-1');byId(key+'-panel').hidden=!active}
+  byId('setup-panel').hidden=name==='radius_log'||name==='qos_groups'||(['updates','nexus_live_traffic','overview','active_users','ethernet','vlan_manager','interfaces','pppoe','ip','routes','qos','tuning','radius_attributes','wireos','asn_refresh','torch'].includes(name)||name==='client_firewall');
+@@ -498,6 +499,7 @@
+   if(full)work.push(loadIP());
+   else {work.push(loadIPAddresses(),summary(),loadVLANs());if(!ipPoolsReady)work.push(loadIPPools());if(!addressListsReady)work.push(loadAddressLists());if(!pppReady)work.push(loadPPP())}
+  }else if(name==='pppoe'){
++  if(typeof loadPPPNetflow==='function')work.push(loadPPPNetflow());
+   work.push(summary(),loadVLANs());if(full||!pppReady)work.push(loadPPP());if(full||!ipPoolsReady)work.push(loadIPPools());if(full||!pppDefaultsReady)work.push(loadPPPDefaults());
+  }else if(full&&(name==='vlan_manager'||name==='interfaces'))work.push(summary(),loadVLANs());
+  else if(full&&name==='ethernet')work.push(summary());
+@@ -770,7 +772,7 @@
+ pppUserForm.addEventListener('submit',async e=>{e.preventDefault();if(pppBusy||!pppReady)return;pppSetBusy(true);try{pppView=await configRequest         ('/api/pppoe/save-user',{revision:pppView.revision,user:{server:0,username:userField('username').value.trim(),password:userField('password').value,enabled:(userField('enabled')                    ).checked}});userField('password').value='';pppUserForm.hidden=true;renderPPPView();byId('pppoe-new-user').focus();put('pppoe-status','Local account saved for all PPPoE servers. Enabled accounts authenticate locally; disabled accounts use RADIUS when configured.')}catch(e){pppError(e,pppUserForm)}finally{pppSetBusy(false)}});
+ serverField('service_mode').addEventListener('change',pppServiceMode);
+ serverField('interface').addEventListener('change',()=>renderPPPInterfaces());
+-function showPPPView(name       ){pppOptionToolbar.hidden=!pppSettingTabs.includes(name);if(!pppOptionToolbar.hidden)renderPPPOptionPicker();for(const key of ['servers','users',...pppSettingTabs]){const active=key===name;byId('pppoe-'+key+'-tab').setAttribute('aria-selected',String(active));byId('pppoe-'+key+'-tab').setAttribute('tabindex',active?'0':'-1');byId('pppoe-'+key+'-view').hidden=!active}}for(const key of ['servers','users']){const tab=byId('pppoe-'+key+'-tab');tab.addEventListener('click',()=>showPPPView(key));tab.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const keys=['servers','users',...pppSettingTabs],index=keys.indexOf(key);const name=e.key==='Home'?keys[0]:e.key==='End'?keys[keys.length-1]:keys[(index+(e.key==='ArrowRight'?1:keys.length-1))%keys.length];showPPPView(name);byId('pppoe-'+name+'-tab').focus()}})}
++function showPPPView(name       ){pppOptionToolbar.hidden=!pppSettingTabs.includes(name);if(!pppOptionToolbar.hidden)renderPPPOptionPicker();for(const key of ['servers','users',...pppSettingTabs]){const active=key===name;byId('pppoe-'+key+'-tab').setAttribute('aria-selected',String(active));byId('pppoe-'+key+'-tab').setAttribute('tabindex',active?'0':'-1');byId('pppoe-'+key+'-view').hidden=!active}if(name==='connection'){if(typeof loadPPPNetflow==='function')void loadPPPNetflow()}else if(typeof pausePPPNetflow==='function')pausePPPNetflow()}for(const key of ['servers','users']){const tab=byId('pppoe-'+key+'-tab');tab.addEventListener('click',()=>showPPPView(key));tab.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const keys=['servers','users',...pppSettingTabs],index=keys.indexOf(key);const name=e.key==='Home'?keys[0]:e.key==='End'?keys[keys.length-1]:keys[(index+(e.key==='ArrowRight'?1:keys.length-1))%keys.length];showPPPView(name);byId('pppoe-'+name+'-tab').focus()}})}
+ function pppReviewRequest(value        ){
+  const id=typeof value==='number'?value:typeof value==='string'&&/^(?:0|[1-9][0-9]?)$/.test(value)?Number(value):Number.NaN;
+  if(!pppReady||!Number.isInteger(id)||id<0||id>pppServerCapacity||(id>0&&!pppView.servers.some(server=>server.id===id)))throw Error('Choose a saved PPPoE server. Reload the PPPoE tab and try Review again.');
+@@ -2636,7 +2638,7 @@
+ let radiusBackupDraft               =[],radiusBackupEditing=-1,radiusBackupBusy=true;
+ const radiusBackupBox=document.createElement('section');
+ radiusBackupBox.className='panel';
+-radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. Adding a backup does not copy databases or change NetFlow destinations. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
++radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. NetFlow can mirror traffic records to active RADIUS servers when enabled below. RADIUS database replication is configured separately. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
+ byId('pppoe-connection-view').append(radiusBackupBox);
+ const radiusBackupDialog=document.createElement('dialog');
+ radiusBackupDialog.id='radius-backup-dialog';
+@@ -2688,6 +2690,168 @@
+ 
+ 
+ pppOptionField('radius_reject_fallback').addEventListener('input',()=>{pppOptionField('radius_replicas_ready').checked=false;renderRadiusBackups()});
++
++                       
++                    
++                  
++                  
++                   
++                
++                 
++                
++  
++
++const pppNetflowEndpoint = '/api/pppoe/netflow';
++const pppNetflowSection = document.createElement('section');
++pppNetflowSection.className = 'panel';
++pppNetflowSection.innerHTML = `
++ <h3>NetFlow collectors</h3>
++ <p>Current UDP destinations <strong id="ppp-netflow-active">—</strong></p>
++ <div class="setup-actions">
++  <label class="confirm-check"><input id="ppp-netflow-enable" type="checkbox" disabled> Send to all active RADIUS servers</label>
++  <button type="button" id="ppp-netflow-reload">Refresh</button>
++  <button type="button" id="ppp-netflow-review" disabled>Review NetFlow</button>
++ </div>
++ <p id="ppp-netflow-status" role="status"></p>
++`;
++byId('pppoe-connection-view').append(pppNetflowSection);
++
++const pppNetflowDialog = document.createElement('dialog');
++pppNetflowDialog.setAttribute('aria-labelledby', 'ppp-netflow-title');
++pppNetflowDialog.innerHTML = `
++ <h2 id="ppp-netflow-title">Review NetFlow destinations</h2>
++ <p id="ppp-netflow-review-note"></p>
++ <ul id="ppp-netflow-targets"></ul>
++ <p id="ppp-netflow-apply-status" role="status"></p>
++ <div class="setup-actions">
++  <button type="button" id="ppp-netflow-cancel">Cancel</button>
++  <button type="button" id="ppp-netflow-confirm" disabled>Apply NetFlow destinations</button>
++ </div>
++`;
++document.body.append(pppNetflowDialog);
++
++const pppNetflowEnable = byId('ppp-netflow-enable')                    ;
++const pppNetflowReviewButton = byId('ppp-netflow-review')                     ;
++const pppNetflowReloadButton = byId('ppp-netflow-reload')                     ;
++const pppNetflowCancelButton = byId('ppp-netflow-cancel')                     ;
++const pppNetflowConfirmButton = byId('ppp-netflow-confirm')                     ;
++let pppNetflowView                        = null;
++let pppNetflowPlan                        = null;
++let pppNetflowRead                         = null;
++let pppNetflowApplying = false;
++
++function pppNetflowVisible() {
++ return dashboardCanCollect() && selectedDashboardTab === 'pppoe' && !byId('pppoe-connection-view').hidden;
++}
++
++function setPPPNetflowControls() {
++ const busy = !!pppNetflowRead || pppNetflowApplying;
++ pppNetflowEnable.disabled = busy || !pppNetflowView?.available;
++ pppNetflowReviewButton.disabled = pppNetflowEnable.disabled;
++ pppNetflowReloadButton.disabled = busy;
++ pppNetflowConfirmButton.disabled = pppNetflowApplying || !pppNetflowPlan?.token;
++ pppNetflowCancelButton.disabled = pppNetflowApplying;
++ pppNetflowSection.setAttribute('aria-busy', String(busy));
++}
++
++function renderPPPNetflow(view                ) {
++ pppNetflowView = view;
++ pppNetflowEnable.checked = view.enabled;
++ put('ppp-netflow-active', view.active?.join(', ') || '—');
++ put('ppp-netflow-status', view.error || view.status || (
++  !view.available ? 'The managed NetFlow exporter is unavailable.' :
++  view.enabled ? 'NetFlow follows active RADIUS settings.' : 'Using the original collector.'
++ ));
++ setPPPNetflowControls();
++}
++
++function pausePPPNetflow() {
++ pppNetflowRead?.abort();
++ pppNetflowRead = null;
++ if (!pppNetflowApplying) {
++  pppNetflowPlan = null;
++  if (pppNetflowDialog.open) pppNetflowDialog.close();
++ }
++ setPPPNetflowControls();
++}
++
++async function loadPPPNetflow(review = false) {
++ if (!pppNetflowVisible() || pppNetflowRead || pppNetflowApplying) return;
++ if (review && !pppNetflowView?.available) return;
++ const controller = new AbortController();
++ pppNetflowRead = controller;
++ setPPPNetflowControls();
++ put('ppp-netflow-status', review ? 'Preparing NetFlow review…' : 'Loading NetFlow destinations…');
++ try {
++  const view = await configRequest                (
++   pppNetflowEndpoint + (review ? '/review' : ''),
++   review ? {enabled: pppNetflowEnable.checked} : undefined,
++   controller.signal
++  );
++  if (controller.signal.aborted || !pppNetflowVisible()) return;
++  if (!review) {
++   renderPPPNetflow(view);
++   return;
++  }
++  if (!view.available || !view.token || !view.targets?.length) {
++   throw Error(view.error || 'A destination review is unavailable. Refresh and try again.');
++  }
++  pppNetflowPlan = view;
++  put('ppp-netflow-review-note', pppNetflowEnable.checked ?
++   'The exporter will send the same flow records to each destination. Confirm the collectors are ready to receive them.' :
++   'The exporter will return to its original collector.');
++  byId('ppp-netflow-targets').replaceChildren(...view.targets.map(target => text('li', target)));
++  put('ppp-netflow-apply-status', '');
++  put('ppp-netflow-status', 'Review ready.');
++  pppNetflowDialog.showModal();
++ } catch (error) {
++  if (!controller.signal.aborted && pppNetflowVisible() && !dashboardIsPause(error)) {
++   if (!review) pppNetflowView = null;
++   put('ppp-netflow-status', (error         ).message);
++  }
++ } finally {
++  if (pppNetflowRead === controller) {
++   pppNetflowRead = null;
++   setPPPNetflowControls();
++  }
++ }
++}
++
++async function applyPPPNetflow() {
++ const plan = pppNetflowPlan;
++ if (pppNetflowApplying || !plan?.token || !pppNetflowVisible()) return;
++ pppNetflowApplying = true;
++ setPPPNetflowControls();
++ put('ppp-netflow-apply-status', 'Applying reviewed NetFlow destinations…');
++ try {
++  const view = await configRequest                (pppNetflowEndpoint + '/apply', {token: plan.token});
++  if (view.error) throw Error(view.error);
++  renderPPPNetflow(view);
++  pppNetflowDialog.close();
++ } catch (error) {
++  const message = (error         ).message;
++  put('ppp-netflow-apply-status', message);
++  put('ppp-netflow-status', message);
++  if (!pppNetflowVisible()) pppNetflowDialog.close();
++ } finally {
++  pppNetflowPlan = null;
++  pppNetflowApplying = false;
++  setPPPNetflowControls();
++ }
++}
++
++pppNetflowReloadButton.addEventListener('click', () => void loadPPPNetflow());
++pppNetflowReviewButton.addEventListener('click', () => void loadPPPNetflow(true));
++pppNetflowConfirmButton.addEventListener('click', () => void applyPPPNetflow());
++pppNetflowCancelButton.addEventListener('click', () => pppNetflowDialog.close());
++pppNetflowDialog.addEventListener('cancel', event => {
++ if (pppNetflowApplying) event.preventDefault();
++});
++pppNetflowDialog.addEventListener('close', () => {
++ pppNetflowPlan = null;
++ setPPPNetflowControls();
++});
++
+ startDashboardVisibility();
+ 
+ // Group catalog reads share the visible tab's existing request cancellation.

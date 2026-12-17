@@ -1,5 +1,5 @@
 # PPPoE BNG updates
 
-The v2026.12.17.6 signed update restores the **Blank or listed names** option for PPPoE servers. See [configuration and rollout](SERVICE-NAME-RESTORE.md) and the [source patch](restore-pppoe-service-names.patch).
+The v2026.12.17.7 signed update adds **NetFlow collectors** under **PPPoE → RADIUS**. See [configuration and rollout](NETFLOW-COLLECTORS.md) and the [source patch](netflow-radius-collectors.patch).
 
-The [RADIUS Apply repair](RADIUS-APPLY-REPAIR.md) remains included.
+The [mixed service-name control](SERVICE-NAME-RESTORE.md) and the [RADIUS Apply repair](RADIUS-APPLY-REPAIR.md) remain included.
