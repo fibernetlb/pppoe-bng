@@ -1,0 +1,660 @@
+--- a/ppp_activation_timeout.go
++++ b/ppp_activation_timeout.go
+@@ -6,11 +6,13 @@
+ 	"time"
+ )
+ 
+-// Only canonical, managed PPPoE stop/restart jobs need a longer wait. Other
+-// commands keep their existing short deadline and the caller deadline still wins.
++// Managed service operations can use a longer wait. The caller deadline still wins.
+ func fixedCommandBudget(name string, args []string) time.Duration {
+ 	if name == "systemctl" && len(args) == 2 && args[0] == "start" && args[1] == netflowRadiusService {
+ 		return 30 * time.Second
++	}
++	if name == "systemctl" && len(args) == 2 && args[0] == "restart" && args[1] == sequentialUnit {
++		return 40 * time.Second
+ 	}
+ 	if name == "systemctl" && len(args) == 2 && (args[0] == "stop" || args[0] == "restart") {
+ 		id, e := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(args[1], "isp-pppoe-server-"), ".service"))
+--- a/ppp_nas_reload.go
++++ b/ppp_nas_reload.go
+@@ -21,7 +21,7 @@
+ // the shared CoA relay. Qualify new RADIUS module builds first.
+ const nasReloadModuleSHA = "eb40f2c91d3b5b2e88eaa876ef608bd9727e3d38fa43952c6e6b8fa235e64063"
+ type nasReloadServer struct { ID int; Before, After, Process string; Mode uint32 }
+-type nasReloadPlan struct { Servers []nasReloadServer; CoARelay bool; Sequential *sequentialActivation }
++type nasReloadPlan struct { Servers []nasReloadServer; CoARelay bool; Sequential *sequentialActivation; Priority *sequentialPriorityPlan }
+ var nasReloadKeys = []string{"nas-identifier", "nas-ip-address", "bind", "server", "timeout", "max-try"}
+ 
+ func nasReloadConfig(before string, o PPPOptions) (string,error) {
+@@ -68,7 +68,15 @@
+ }
+ func(a *configAgent)reviewNASReload(caller string)(*PPPSharedReview,error){
+  if _,e:=os.Stat(filepath.Join(a.state,"nas-reload-pending.json"));!os.IsNotExist(e){return nil,errors.New("Inspect the incomplete NAS reload transaction before reviewing again")}
+- o:=a.commonPPPOptions();if o.RadiusRejectFallback{return a.reviewSequentialNAS(caller)};if commit,e:=readSequentialCommit(a.state);e!=nil{return nil,e}else if commit!=nil{return nil,errors.New("Sequential RADIUS owner routing is active; drain or migrate its sessions before returning to native mode")};if f:=validatePPPOptions(o,true);len(f)>0{return nil,f}
++ o:=a.commonPPPOptions()
++ commit, e := readSequentialCommit(a.state)
++ if e != nil { return nil,e }
++ if o.RadiusRejectFallback {
++  if commit != nil { return a.reviewSequentialPriority(caller,commit) }
++  return a.reviewSequentialNAS(caller)
++ }
++ if commit != nil { return nil,errors.New("Sequential RADIUS owner routing is active; drain or migrate its sessions before returning to native mode") }
++ if f:=validatePPPOptions(o,true);len(f)>0{return nil,f}
+  if o.AcctOn{return nil,errors.New("Accounting-On/Off must stay disabled for the shared NAS")}
+  b,e:=os.ReadFile(a.engine.path("/opt/isp-dashboard/accel-modules/libradius-dashboard.so"));if e!=nil{return nil,errors.New("Cannot inspect the installed RADIUS module")};sum:=sha256.Sum256(b);if hex.EncodeToString(sum[:])!=nasReloadModuleSHA{return nil,errors.New("Installed RADIUS module has not been qualified for safe NAS reload; no restart was attempted")}
+  p:=&PPPSharedReview{Caller:caller,Revision:a.ppp.Revision,PoolRevision:a.ipPools.Revision,Expires:time.Now().Add(5*time.Minute),NAS:&nasReloadPlan{}}
+@@ -93,6 +101,7 @@
+ }
+ func(a *configAgent)applyNASReload(p *PPPSharedReview)(retErr error){
+  if p.NAS==nil{return errors.New("Missing NAS reload review")}
++ if p.NAS.Priority!=nil{return a.applySequentialPriority(p)}
+  if p.NAS.Sequential!=nil{return a.applySequentialNAS(p)}
+  fresh,e:=a.reviewNASReload(p.Caller);if e!=nil{return e};if !reflect.DeepEqual(fresh.NAS,p.NAS){return errors.New("NAS configuration or process changed; review again")}
+  backup:=filepath.Join(a.state,"backups",fmt.Sprintf("nas-reload-%d",time.Now().UnixNano()));data,e:=json.Marshal(p);if e!=nil{return e};if e=atomicFile(filepath.Join(backup,"review.json"),data,0600);e!=nil{return e}
+--- a/ppp_radius_backups.ts
++++ b/ppp_radius_backups.ts
+@@ -2,7 +2,7 @@
+ let radiusBackupDraft:RadiusBackup[]=[],radiusBackupEditing=-1,radiusBackupBusy=true;
+ const radiusBackupBox=document.createElement('section');
+ radiusBackupBox.className='panel';
+-radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. NetFlow can mirror traffic records to active RADIUS servers when enabled below. RADIUS database replication is configured separately. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
++radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. NetFlow can mirror traffic records to active RADIUS servers when enabled below. RADIUS database replication is configured separately. Save stores a draft. Use Review without restart to see which services a change affects.</p></details></div><p id="radius-applied-primary" role="status"></p><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
+ byId('pppoe-connection-view').append(radiusBackupBox);
+ const radiusBackupDialog=document.createElement('dialog');
+ radiusBackupDialog.id='radius-backup-dialog';
+@@ -15,6 +15,8 @@
+ function renderRadiusBackups(){
+  const rows=byId('radius-backup-rows');rows.replaceChildren();const sequential=(pppOptionField('radius_reject_fallback') as HTMLInputElement).checked;const readyLabel=pppOptionField('radius_replicas_ready').closest('label');if(readyLabel)readyLabel.hidden=sequential;
+  (byId('radius-backup-add') as HTMLButtonElement).disabled=radiusBackupBusy||radiusBackupDraft.length>=7;
++ const primary=pppView.radius_applied_primary;
++ put('radius-applied-primary',primary?'Applied primary · '+primary:'Applied primary unavailable');
+  const appliedBackups=new Set(pppView.radius_applied_backups);
+  for(const [index,b] of radiusBackupDraft.entries()){
+   const active=appliedBackups.has(b.host);
+--- a/ppp_shared.go
++++ b/ppp_shared.go
+@@ -77,7 +77,11 @@
+ 	for _, u := range a.ppp.Users {
+ 		users = append(users, map[string]any{"server": 0, "username": u.Username, "enabled": u.Enabled, "has_password": u.Password != ""})
+ 	}
+-	return map[string]any{"max_servers": maxPPPServers, "revision": a.ppp.Revision, "servers": servers, "users": users, "common": publicPPPOptions(a.commonPPPOptions()), "shared_pools": a.ppp.Pools, "shared_saved": a.ppp.Common != nil, "radius_applied_backups": a.appliedSequentialBackups()}
++	primary, backups := "", []string{}
++	if applied := a.appliedSequentialHosts(); len(applied) > 0 {
++		primary, backups = applied[0], applied[1:]
++	}
++	return map[string]any{"max_servers": maxPPPServers, "revision": a.ppp.Revision, "servers": servers, "users": users, "common": publicPPPOptions(a.commonPPPOptions()), "shared_pools": a.ppp.Pools, "shared_saved": a.ppp.Common != nil, "radius_applied_primary": primary, "radius_applied_backups": backups}
+ }
+ func (a *configAgent) saveSharedPPPOptions(w http.ResponseWriter, r *http.Request) {
+ 	var in struct {
+--- a/ppp_shared_apply.go
++++ b/ppp_shared_apply.go
+@@ -3,7 +3,7 @@
+ import("context";"crypto/rand";"encoding/hex";"encoding/json";"errors";"fmt";"net/http";"os";"path/filepath";"strings";"time")
+ type PPPSharedReview struct{NAS *nasReloadPlan;Token string;Expires time.Time;Caller string;Revision,PoolRevision int64;Plans []*PPPReview}
+ func(a *configAgent)reviewSharedPPP(caller string)(*PPPSharedReview,error){p:=&PPPSharedReview{Caller:caller,Revision:a.ppp.Revision,PoolRevision:a.ipPools.Revision,Expires:time.Now().Add(5*time.Minute)};a.sharedReviewing=true;defer func(){a.sharedReviewing=false}();for _,s:=range a.ppp.Servers{if s.Applied==0||s.Disabled{continue};plan,e:=a.reviewPPP(s.ID,caller);if e!=nil{return nil,fmt.Errorf("%s: %w",s.Name,e)};p.Plans=append(p.Plans,plan)};if len(p.Plans)==0{return nil,errors.New("No enabled, previously activated servers. Use Review on a server row to activate it first.")};token:=make([]byte,32);if _,e:=rand.Read(token);e!=nil{return nil,e};p.Token=hex.EncodeToString(token);return p,nil}
+-func(a *configAgent)previewSharedPPP(w http.ResponseWriter,r *http.Request){var in struct{Scope string `json:"scope"`};if decodeConfig(w,r,&in)!=nil||in.Scope!="nas"{responseJSON(w,422,map[string]string{"error":"Shared activation requires an explicit NAS reload review. Review other server changes separately."});return};p,e:=a.reviewNASReload(r.Header.Get("X-Config-Caller"));if e!=nil{body:=map[string]any{"error":e.Error()};var f FieldErrors;if errors.As(e,&f){body["fields"]=f};responseJSON(w,422,body);return};a.sharedPending=p;configs:=[]string{};changes:=[]string{"Reload NAS/RADIUS connection fields only. PPPoE processes are not stopped or restarted; connected sessions stay established.","Apply NAS identifier, NAS/source IP, RADIUS host/ports and request timeout/retries. Pools, DNS, service names, threads, PADI, session policies and all other pending edits stay unchanged.","Existing sessions keep their original NAS identity in interim accounting; new sessions use the new identity. Keep the old NAS address and registration available until those sessions end naturally.","Verify the new RADIUS registration and reachability before applying. A reload acknowledgement does not prove authentication, accounting or quota support on the destination RADIUS server.","Unsupported shared-secret, CoA enable/port/secret or module changes are rejected without a restart. Rollback restores files and reloads only."};if p.NAS.Sequential!=nil{changes=[]string{"Start a separate version-pinned sequential RADIUS proxy, seed verified legacy sessions and reload only RADIUS connection fields. No PPPoE process restart, disconnect or manual rate update.","Try the primary first for each new login, then each enabled backup after any Access-Reject or bounded timeout. A disabled, expired or wrong-password primary account can be accepted by a backup.","Accounting and CoA/Disconnect follow the accepting server. Existing users remain owned by the current primary and retain addresses and rates.","Refresh only the shared CoA relay and add its Unix-socket permission. NetFlow, database/password/quota replication and RADIUS policies are unchanged.","Before commit, failures use reload-only rollback. After commit, emergency recovery disarms new fallback but keeps owner routing; do not bypass the proxy while backup-owned sessions exist.","Emergency command: /opt/isp-dashboard/isp-dashboard --radius-sequential-disarm. Future upstream/identity changes require a separately qualified owner-preserving migration."}};if p.NAS.CoARelay{changes=append(changes,"Refresh only the shared CoA relay to load multi-server source handling. PPPoE processes and subscriber rates stay unchanged.")};for _,v:=range p.Plans{public:=publicPPPReview(v);configs=append(configs,"# "+v.Server.Name+"\n"+public["config"].(string));changes=append(changes,fmt.Sprintf("Reload NAS connection for %s on %s using %s authentication",v.Server.Name,v.Server.Interface,optionsFor(v.Server).AuthMode))};responseJSON(w,200,map[string]any{"mode":"nas-reload","token":p.Token,"expires":p.Expires,"changes":changes,"config":strings.Join(configs,"\n\n")})}
++func(a *configAgent)previewSharedPPP(w http.ResponseWriter,r *http.Request){var in struct{Scope string `json:"scope"`};if decodeConfig(w,r,&in)!=nil||in.Scope!="nas"{responseJSON(w,422,map[string]string{"error":"Shared activation requires an explicit NAS reload review. Review other server changes separately."});return};p,e:=a.reviewNASReload(r.Header.Get("X-Config-Caller"));if e!=nil{body:=map[string]any{"error":e.Error()};var f FieldErrors;if errors.As(e,&f){body["fields"]=f};responseJSON(w,422,body);return};a.sharedPending=p;if p.NAS.Priority!=nil{publicSequentialPriorityReview(w,p);return};configs:=[]string{};changes:=[]string{"Reload NAS/RADIUS connection fields only. PPPoE processes are not stopped or restarted; connected sessions stay established.","Apply NAS identifier, NAS/source IP, RADIUS host/ports and request timeout/retries. Pools, DNS, service names, threads, PADI, session policies and all other pending edits stay unchanged.","Existing sessions keep their original NAS identity in interim accounting; new sessions use the new identity. Keep the old NAS address and registration available until those sessions end naturally.","Verify the new RADIUS registration and reachability before applying. A reload acknowledgement does not prove authentication, accounting or quota support on the destination RADIUS server.","Unsupported shared-secret, CoA enable/port/secret or module changes are rejected without a restart. Rollback restores files and reloads only."};if p.NAS.Sequential!=nil{changes=[]string{"Start a separate version-pinned sequential RADIUS proxy, seed verified legacy sessions and reload only RADIUS connection fields. No PPPoE process restart, disconnect or manual rate update.","Try the primary first for each new login, then each enabled backup after any Access-Reject or bounded timeout. A disabled, expired or wrong-password primary account can be accepted by a backup.","Accounting and CoA/Disconnect follow the accepting server. Existing users remain owned by the current primary and retain addresses and rates.","Refresh only the shared CoA relay and add its Unix-socket permission. NetFlow, database/password/quota replication and RADIUS policies are unchanged.","Before commit, failures use reload-only rollback. After commit, emergency recovery disarms new fallback but keeps owner routing; do not bypass the proxy while backup-owned sessions exist.","Emergency command: /opt/isp-dashboard/isp-dashboard --radius-sequential-disarm. You can later review a new login order for the same peers. Changing peer membership or the NAS identity requires a separate migration."}};if p.NAS.CoARelay{changes=append(changes,"Refresh only the shared CoA relay to load multi-server source handling. PPPoE processes and subscriber rates stay unchanged.")};for _,v:=range p.Plans{public:=publicPPPReview(v);configs=append(configs,"# "+v.Server.Name+"\n"+public["config"].(string));changes=append(changes,fmt.Sprintf("Reload NAS connection for %s on %s using %s authentication",v.Server.Name,v.Server.Interface,optionsFor(v.Server).AuthMode))};responseJSON(w,200,map[string]any{"mode":"nas-reload","token":p.Token,"expires":p.Expires,"changes":changes,"config":strings.Join(configs,"\n\n")})}
+ func(a *configAgent)applySharedPPPRequest(w http.ResponseWriter,r *http.Request){
+  var in struct{Token string `json:"token"`;Confirm bool `json:"confirm"`}
+  if decodeConfig(w,r,&in)!=nil{responseJSON(w,400,map[string]string{"error":"Invalid activation"});return}
+--- a/pppoe.ts
++++ b/pppoe.ts
+@@ -1,8 +1,8 @@
+ const pppServerCapacity=128;
+ type PPPServer={thread_count?:number;burst_defaults?:{padi_limit:number;max_starting:number};pool_override?:PPPPoolPair;sid_uppercase?:boolean;pending?:boolean;options?:PPPOptions;disabled?:boolean;id:number;name:string;interface:string;local_pool:string;remote_pool:string;service_mode:string;service_name:string;dns:string;revision:number;applied_revision:number};
+ type PPPUser={server:number;username:string;enabled:boolean;has_password?:boolean};
+-type PPPView={common?:PPPOptions;radius_applied_backups?:string[];shared_pools?:{local_id:number;remote_id:number};shared_saved?:boolean;revision:number;servers:PPPServer[];users:PPPUser[];csrf?:string};
+-type PPPPlan={mode?:string;all?:boolean;token:string;changes:string[];config:string};
++type PPPView={common?:PPPOptions;radius_applied_primary?:string;radius_applied_backups?:string[];shared_pools?:{local_id:number;remote_id:number};shared_saved?:boolean;revision:number;servers:PPPServer[];users:PPPUser[];csrf?:string};
++type PPPPlan={mode?:string;order_only?:boolean;all?:boolean;token:string;changes:string[];config?:string};
+ let pppUserPage=1,pppSelectedServer=0,pppEditorRequest=0;
+ let pppView:PPPView={revision:0,servers:[],users:[]},pppBusy=false,pppReady=false,pppPlan:PPPPlan|null=null;
+ const pppServerForm=byId('pppoe-server-form') as HTMLFormElement,pppUserForm=byId('pppoe-user-form') as HTMLFormElement,pppDialog=byId('pppoe-dialog') as HTMLDialogElement;
+@@ -87,7 +87,22 @@
+ async function reviewPPPServer(value:unknown,canOpen:()=>boolean=()=>true){
+  if(pppBusy)return;pppPlan=null;let shared=false;const originalTab=selectedDashboardTab;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;
+  try{const {id,path,body}=pppReviewRequest(value);shared=!id;pppSelectedServer=id;pppSetBusy(true);if(shared)setPPPOptionBusy(true);const progress=shared?'Reviewing shared settings across '+pppView.servers.filter(s=>!s.disabled&&s.applied_revision>0).length+' server profiles… No settings are being applied.':'Reviewing server settings… No settings are being applied.';put('pppoe-status',progress);if(shared)put('pppoe-options-state',progress);
+- pppPlan=await configRequest<PPPPlan>(path,body);if(!canOpen()||selectedDashboardTab!==originalTab||!dashboardCanCollect()){pppPlan=null;return}if(shared&&pppPlan.mode!=='nas-reload')throw Error('The configuration service did not return a verified no-restart NAS/RADIUS review. No activation is allowed; update or reload the dashboard.');pppPlan.all=shared;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review NAS / RADIUS reload');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this reloads only NAS/RADIUS connection fields, keeps sessions connected, and leaves other drafts pending.');put('pppoe-confirm',id?'Activate server':'Apply without restart');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack') as HTMLInputElement).checked=false;(byId('pppoe-confirm') as HTMLButtonElement).disabled=true;put('pppoe-status','Review ready. No settings have been activated.');if(shared)put('pppoe-options-state','Review ready. No settings have been activated.');pppDialog.showModal()
++ pppPlan=await configRequest<PPPPlan>(path,body);
++ if(!canOpen()||selectedDashboardTab!==originalTab||!dashboardCanCollect()){pppPlan=null;return}
++ if(shared&&pppPlan.mode!=='nas-reload')throw Error('The configuration service did not return a verified no-restart NAS/RADIUS review. No activation is allowed; update or reload the dashboard.');
++ pppPlan.all=shared;
++ const orderOnly=shared&&pppPlan.order_only===true;
++ put('pppoe-dialog-title',orderOnly?'Review RADIUS login priority':id?'Review PPPoE activation':'Review NAS / RADIUS reload');
++ put('pppoe-ack-text',orderOnly?'I understand the RADIUS proxy briefly restarts. PPPoE sessions stay connected and keep their current RADIUS server.':id?'I understand this restarts this server and disconnects its sessions.':'I understand this reloads only NAS/RADIUS connection fields, keeps sessions connected, and leaves other drafts pending.');
++ put('pppoe-confirm',orderOnly?'Apply RADIUS priority':id?'Activate server':'Apply without restart');
++ byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));
++ put('pppoe-config',pppPlan.config||'');
++ put('pppoe-apply-status','');
++ (byId('pppoe-ack') as HTMLInputElement).checked=false;
++ (byId('pppoe-confirm') as HTMLButtonElement).disabled=true;
++ put('pppoe-status','Review ready. No settings have been activated.');
++ if(shared)put('pppoe-options-state','Review ready. No settings have been activated.');
++ pppDialog.showModal()
+  }catch(error){pppPlan=null;if(dashboardIsPause(error))return;const timedOut=error instanceof Error&&(error.name==='TimeoutError'||/timed out/i.test(error.message));const e=timedOut?new Error('Review timed out before completion. No settings were activated. Reload PPPoE settings and review again.'):error;if(shared){const message=(e as Error).message||String(e);put('pppoe-options-state',message);put('pppoe-status',message);handlePPPOptionError(e as ConfigError,0);return}if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)
+  }finally{pppSetBusy(false);if(shared)setPPPOptionBusy(false)}
+ }
+@@ -96,19 +111,26 @@
+  const plan=pppPlan;
+  if(pppBusy||!plan||!(byId('pppoe-ack') as HTMLInputElement).checked)return;
+  const reloadOnly=plan.mode==='nas-reload';
++ const orderOnly=reloadOnly&&plan.all&&plan.order_only===true;
+  const confirm=byId('pppoe-confirm') as HTMLButtonElement;
+  const cancel=byId('pppoe-cancel') as HTMLButtonElement;
+  pppSetBusy(true);
+  confirm.disabled=true;
+  cancel.disabled=true;
+- if(reloadOnly)put('pppoe-apply-status','Applying the reviewed RADIUS settings. This may take a few minutes.');
++ if(reloadOnly)put('pppoe-apply-status',orderOnly?'Applying the reviewed RADIUS login priority…':'Applying the reviewed RADIUS settings. This may take a few minutes.');
+  try{
+   pppView=await configRequest<PPPView>(plan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:plan.token,confirm:true});
+   pppDialog.close();
+   pppPlan=null;
+   renderPPPView();
+-  put('pppoe-status',reloadOnly?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');
+-  if(reloadOnly)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.');
++  if(orderOnly){
++   const message='RADIUS login priority updated. Existing session ownership is preserved.';
++   put('pppoe-status',message);
++   put('pppoe-options-state',message);
++  }else{
++   put('pppoe-status',reloadOnly?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');
++   if(reloadOnly)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.');
++  }
+  }catch(error){
+   pppPlan=null;
+   const message=error instanceof Error?error.message:String(error);
+--- a/radius_sequential_activation.go
++++ b/radius_sequential_activation.go
+@@ -126,16 +126,14 @@
+ 	return &result, nil
+ }
+ 
+-func (a *configAgent) appliedSequentialBackups() []string {
++func (a *configAgent) appliedSequentialHosts() []string {
+ 	hosts := []string{}
+ 	commit, err := readSequentialCommit(a.state)
+ 	if err != nil || commit == nil || commit.Phase != "active" {
+ 		return hosts
+ 	}
+-	for index, upstream := range commit.Config.Upstreams {
+-		if index > 0 {
+-			hosts = append(hosts, upstream.Host)
+-		}
++	for _, upstream := range commit.Config.Upstreams {
++		hosts = append(hosts, upstream.Host)
+ 	}
+ 	return hosts
+ }
+--- /dev/null
++++ b/radius_sequential_priority.go
+@@ -0,0 +1,359 @@
++package main
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"reflect"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++)
++
++type sequentialPriorityPlan struct {
++	Process                    string
++	BeforeConfig, BeforeCommit string
++	AfterConfig, AfterCommit   []byte
++	Before, After              []string
++	Config                     sequentialProxyConfig
++	ComponentSHA               string
++	Servers                    []nasReloadServer
++}
++
++func sequentialPriorityHosts(upstreams []sequentialUpstream) []string {
++	result := make([]string, 0, len(upstreams))
++	for _, v := range upstreams {
++		result = append(result, v.Host)
++	}
++	return result
++}
++
++func publicSequentialPriorityReview(w http.ResponseWriter, p *PPPSharedReview) {
++	order := p.NAS.Priority
++	responseJSON(w, http.StatusOK, map[string]any{
++		"mode": "nas-reload", "order_only": true, "token": p.Token, "expires": p.Expires,
++		"changes": []string{
++			"Current login order: " + strings.Join(order.Before, " → "),
++			"New login order: " + strings.Join(order.After, " → "),
++			"Restart only the RADIUS proxy. Login, accounting and CoA requests in flight may retry briefly.",
++			"Connected PPPoE users keep their sessions, rates and current RADIUS owners.",
++			"NetFlow continues sending to the existing collectors.",
++		},
++		"config": "",
++	})
++}
++
++func desiredSequentialPriority(commit *sequentialCommit, o PPPOptions, now time.Time) (sequentialProxyConfig, error) {
++	if commit == nil || commit.Phase != "active" {
++		return sequentialProxyConfig{}, errors.New("The active RADIUS proxy has no completed ownership record")
++	}
++	if f := validatePPPOptions(o, true); len(f) > 0 {
++		return sequentialProxyConfig{}, f
++	}
++	config := commit.Config
++	if o.AuthMode != "radius" || !o.RadiusRejectFallback || !o.CoA || o.AcctOn || o.AcctTimeout != 0 ||
++		config.NASIP != o.NASIP || config.NASID != o.NASID || config.Secret != o.Secret ||
++		config.Timeout != o.Timeout*1000 || config.Attempts != o.Retries {
++		return sequentialProxyConfig{}, errors.New("This review changes login priority only. Restore the active NAS, authentication, accounting and CoA fields before reviewing the order")
++	}
++	old := map[string]sequentialUpstream{}
++	for _, peer := range config.Upstreams {
++		if peer.Host == "" || peer.Auth != o.AuthPort || peer.Acct != o.AcctPort {
++			return sequentialProxyConfig{}, errors.New("RADIUS ports changed. Changing ports on session owners requires a separate migration")
++		}
++		old[peer.Host] = peer
++	}
++	hosts := radiusEndpointHosts(o)
++	if len(old) < 2 || len(old) != len(config.Upstreams) || len(hosts) != len(old) {
++		return sequentialProxyConfig{}, errors.New("Keep the same enabled RADIUS servers when changing priority. Adding or removing a session owner needs a separate migration")
++	}
++	next := make([]sequentialUpstream, 0, len(hosts))
++	for _, host := range hosts {
++		peer, exists := old[host]
++		if !exists {
++			return sequentialProxyConfig{}, errors.New("The enabled RADIUS addresses changed. This review supports changing the order of the current servers")
++		}
++		next = append(next, peer)
++	}
++	if slices.Equal(config.Upstreams, next) {
++		return sequentialProxyConfig{}, errors.New("This RADIUS login priority is already active")
++	}
++	for _, legacy := range config.Legacy {
++		if now.Unix() <= legacy.Until {
++			return sequentialProxyConfig{}, errors.New("Wait for the existing RADIUS legacy-session discovery window before changing priority")
++		}
++	}
++	config.Upstreams = next
++	return config, nil
++}
++
++func (a *configAgent) sequentialPriorityProcess(ctx context.Context, component string) (string, error) {
++	out, err := a.engine.run(ctx, "systemctl", []string{"show", sequentialUnit, "-p", "MainPID", "-p", "ExecMainStartTimestampMonotonic", "-p", "ActiveState", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "ExecStart"}, "")
++	if err != nil {
++		return "", errors.New("Cannot inspect the active RADIUS proxy")
++	}
++	values := map[string]string{}
++	for _, line := range strings.Split(out, "\n") {
++		if k, v, ok := strings.Cut(line, "="); ok {
++			values[k] = v
++		}
++	}
++	pid, pidErr := strconv.Atoi(values["MainPID"])
++	start, startErr := strconv.ParseUint(values["ExecMainStartTimestampMonotonic"], 10, 64)
++	if values["ActiveState"] != "active" || pidErr != nil || startErr != nil || pid < 2 || start == 0 {
++		return "", errors.New("RADIUS proxy is not running")
++	}
++	// The agent's sandbox cannot dereference another service's /proc/PID/exe.
++	// Compare systemd's loaded executable and arguments with the pinned unit.
++	invocation := fmt.Sprintf("{ path=%s ; argv[]=%s --radius-sequential-proxy %s ; ",
++		component, component, filepath.Join(sequentialBase(a.state), "config.json"))
++	if values["FragmentPath"] != sequentialUnitPath || values["DropInPaths"] != "" ||
++		!strings.HasPrefix(values["ExecStart"], invocation) {
++		return "", errors.New("Running RADIUS proxy does not match its pinned build")
++	}
++	return fmt.Sprintf("%d/%d", pid, start), nil
++}
++
++func priorityRead(path string, limit int64, private bool) ([]byte, error) {
++	info, err := os.Lstat(path)
++	if err != nil || !info.Mode().IsRegular() || info.Size() > limit || (private && info.Mode().Perm()&0077 != 0) {
++		return nil, errors.New("Cannot inspect a verified RADIUS component file")
++	}
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, errors.New("Cannot open a verified RADIUS component file")
++	}
++	defer f.Close()
++	b, err := io.ReadAll(io.LimitReader(f, limit+1))
++	if err != nil || int64(len(b)) > limit {
++		return nil, errors.New("Cannot read a complete RADIUS component file")
++	}
++	return b, nil
++}
++
++func (a *configAgent) reviewSequentialPriority(caller string, commit *sequentialCommit) (*PPPSharedReview, error) {
++	o := a.commonPPPOptions()
++	next, err := desiredSequentialPriority(commit, o, time.Now())
++	if err != nil {
++		return nil, err
++	}
++	base := sequentialBase(a.state)
++	sha, err := hex.DecodeString(commit.ComponentSHA)
++	if err != nil || len(sha) != sha256.Size || next.State != filepath.Join(base, "state") {
++		return nil, errors.New("Cannot verify the active RADIUS proxy component identity")
++	}
++	component := filepath.Join(base, "components", commit.ComponentSHA, "isp-dashboard")
++	exe, err := priorityRead(component, 48<<20, false)
++	if err != nil || fmt.Sprintf("%x", sha256.Sum256(exe)) != commit.ComponentSHA {
++		return nil, errors.New("Installed RADIUS proxy component changed")
++	}
++	unit, err := priorityRead(a.engine.path(sequentialUnitPath), 64<<10, false)
++	if err != nil || string(unit) != sequentialComponentUnit(a.state, commit.ComponentSHA) {
++		return nil, errors.New("RADIUS proxy service definition differs from its owned definition")
++	}
++	cfg, err := priorityRead(filepath.Join(base, "config.json"), 256<<10, true)
++	var current sequentialProxyConfig
++	if err != nil || json.Unmarshal(cfg, &current) != nil || !reflect.DeepEqual(current, commit.Config) {
++		return nil, errors.New("The proxy file differs from the active RADIUS receipt")
++	}
++	receipt, err := priorityRead(filepath.Join(base, "committed.json"), 256<<10, true)
++	var currentCommit sequentialCommit
++	if err != nil || json.Unmarshal(receipt, &currentCommit) != nil || !reflect.DeepEqual(currentCommit, *commit) {
++		return nil, errors.New("The RADIUS receipt changed during review")
++	}
++	listeners := map[int]bool{}
++	for _, l := range current.Listeners {
++		auth, acct := sequentialPorts(l.Server)
++		if l.Server < 1 || l.Server > maxPPPServers || listeners[l.Server] || l.Auth != auth || l.Acct != acct {
++			return nil, errors.New("Cannot verify the active proxy listener topology")
++		}
++		listeners[l.Server] = true
++	}
++	before := sequentialPriorityHosts(current.Upstreams)
++	wanted := slices.Sorted(slices.Values(before))
++	servers := []nasReloadServer{}
++	for _, server := range a.ppp.Servers {
++		if server.Disabled || server.Applied == 0 {
++			continue
++		}
++		path := a.engine.path(fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", server.ID))
++		raw, readErr := priorityRead(path, 128<<10, true)
++		values := readINIValues(string(raw))
++		entries := radiusServerEntries(string(raw))
++		auth, acct := sequentialPorts(server.ID)
++		expected := fmt.Sprintf("%s,%s,auth-port=%d,acct-port=%d", current.NASIP, current.Secret, auth, acct)
++		if readErr != nil || !listeners[server.ID] || reloadServerID(string(raw)) != server.ID ||
++			values["dashboard-radius.sequential"] != "1" || values["dashboard-radius.shared"] != "1" ||
++			!slices.Equal(slices.Sorted(slices.Values(strings.Split(values["dashboard-radius.sequential-upstreams"], ","))), wanted) ||
++			values["dashboard-radius.sequential-auth-port"] != strconv.Itoa(o.AuthPort) ||
++			values["dashboard-radius.sequential-acct-port"] != strconv.Itoa(o.AcctPort) ||
++			values["radius.nas-ip-address"] != current.NASIP || values["radius.bind"] != current.NASIP ||
++			values["radius.nas-identifier"] != current.NASID || values["radius.acct-timeout"] != "0" ||
++			values["radius.acct-on"] != "0" || len(entries) != 1 || entries[0] != expected {
++			return nil, fmt.Errorf("Cannot verify applied RADIUS ownership for PPPoE server %d", server.ID)
++		}
++		if values["dashboard-radius.coa-port"] != strconv.Itoa(o.CoAPort) ||
++			values["radius.dae-server"] != fmt.Sprintf("127.0.0.1:%d,%s", 30000+server.ID, o.CoASecret) {
++			return nil, errors.New("CoA settings differ from the live relay. Restore the applied CoA settings before changing priority")
++		}
++		servers = append(servers, nasReloadServer{ID: server.ID, After: string(raw)})
++	}
++	if len(servers) == 0 {
++		return nil, errors.New("No active managed PPPoE proxy listeners are available")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++	defer cancel()
++	process, err := a.sequentialPriorityProcess(ctx, component)
++	if err != nil {
++		return nil, err
++	}
++	status, err := a.sequentialControl(ctx, map[string]any{"op": "status"})
++	if err != nil || status["armed"] != true {
++		return nil, errors.New("RADIUS proxy is not ready with sequential authentication enabled")
++	}
++	verification := &nasReloadPlan{Servers: servers, Sequential: &sequentialActivation{Config: current, ComponentSHA: commit.ComponentSHA}}
++	if err := a.verifySequentialCoA(ctx, verification); err != nil {
++		return nil, err
++	}
++	updated := *commit
++	updated.Config = next
++	data, err := json.Marshal(next)
++	if err != nil {
++		return nil, err
++	}
++	afterReceipt, err := json.Marshal(updated)
++	if err != nil {
++		return nil, err
++	}
++	token := make([]byte, 32)
++	if _, err = rand.Read(token); err != nil {
++		return nil, err
++	}
++	return &PPPSharedReview{
++		Caller: caller, Token: hex.EncodeToString(token), Expires: time.Now().Add(5 * time.Minute),
++		Revision: a.ppp.Revision, PoolRevision: a.ipPools.Revision,
++		NAS: &nasReloadPlan{Priority: &sequentialPriorityPlan{
++			Process: process, BeforeConfig: string(cfg), BeforeCommit: string(receipt),
++			AfterConfig: data, AfterCommit: afterReceipt, Config: next, ComponentSHA: commit.ComponentSHA,
++			Before: before, After: sequentialPriorityHosts(next.Upstreams), Servers: servers,
++		}},
++	}, nil
++}
++
++func (a *configAgent) verifySequentialPriority(ctx context.Context, plan *sequentialPriorityPlan, previous string) error {
++	component := filepath.Join(sequentialBase(a.state), "components", plan.ComponentSHA, "isp-dashboard")
++	process, err := a.sequentialPriorityProcess(ctx, component)
++	if err != nil || process == previous {
++		return errors.New("The RADIUS proxy did not start a new verified process")
++	}
++	status, err := a.sequentialControl(ctx, map[string]any{"op": "status"})
++	if err != nil || status["armed"] != true {
++		return errors.New("The restarted proxy did not report active owner routing")
++	}
++	ids := make([]int, 0, len(plan.Servers))
++	for _, v := range plan.Servers {
++		ids = append(ids, v.ID)
++	}
++	if err := a.probeSequential(ctx, plan.Config, ids); err != nil {
++		return err
++	}
++	return a.verifySequentialCoA(ctx, &nasReloadPlan{Servers: plan.Servers, Sequential: &sequentialActivation{
++		Config: plan.Config, ComponentSHA: plan.ComponentSHA,
++	}})
++}
++
++func (a *configAgent) applySequentialPriority(p *PPPSharedReview) (retErr error) {
++	current, err := a.reviewNASReload(p.Caller)
++	if err != nil {
++		return err
++	}
++	plan := p.NAS.Priority
++	if !reflect.DeepEqual(current.NAS.Priority, plan) {
++		return errors.New("The RADIUS proxy or draft changed. Review login priority again")
++	}
++	base := sequentialBase(a.state)
++	configPath, receiptPath := filepath.Join(base, "config.json"), filepath.Join(base, "committed.json")
++	pending := filepath.Join(a.state, "nas-reload-pending.json")
++	backup := filepath.Join(a.state, "backups", fmt.Sprintf("radius-priority-%d", time.Now().UnixNano()))
++	snapshot := map[string]string{"config": plan.BeforeConfig, "commit": plan.BeforeCommit}
++	record, err := json.Marshal(snapshot)
++	if err != nil {
++		return err
++	}
++	if err := atomicFile(filepath.Join(backup, "prior.json"), record, 0600); err != nil {
++		return err
++	}
++	if err := atomicFile(pending, []byte(backup), 0600); err != nil {
++		return err
++	}
++	started := false
++	stage := "write proxy priority"
++	defer func() {
++		if retErr == nil {
++			if err := os.Remove(pending); err != nil {
++				retErr = errors.New("RADIUS priority applied. Its transaction record needs inspection")
++			}
++			return
++		}
++		failures := 0
++		for _, file := range []struct {
++			path, before string
++			after        []byte
++		}{
++			{configPath, plan.BeforeConfig, plan.AfterConfig}, {receiptPath, plan.BeforeCommit, plan.AfterCommit},
++		} {
++			current, err := priorityRead(file.path, 256<<10, true)
++			switch {
++			case err != nil:
++				failures++
++			case string(current) == file.before:
++			case string(current) == string(file.after):
++				if atomicFile(file.path, []byte(file.before), 0600) != nil {
++					failures++
++				}
++			default:
++				failures++
++			}
++		}
++		if started && failures == 0 {
++			rb, cancel := context.WithTimeout(context.Background(), 60*time.Second)
++			defer cancel()
++			before, _ := a.sequentialPriorityProcess(rb, filepath.Join(base, "components", plan.ComponentSHA, "isp-dashboard"))
++			old := *plan
++			_ = json.Unmarshal([]byte(plan.BeforeConfig), &old.Config)
++			if _, err := a.engine.run(rb, "systemctl", []string{"restart", sequentialUnit}, ""); err != nil ||
++				a.verifySequentialPriority(rb, &old, before) != nil {
++				failures++
++			}
++		}
++		if failures == 0 && os.Remove(pending) != nil {
++			failures++
++		}
++		retErr = fmt.Errorf("RADIUS priority failed at %s. Rollback reported %d errors. Private backup: %s", stage, failures, backup)
++	}()
++	if err := atomicFile(configPath, plan.AfterConfig, 0600); err != nil {
++		return err
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
++	defer cancel()
++	stage = "restart RADIUS proxy"
++	started = true
++	if _, err := a.engine.run(ctx, "systemctl", []string{"restart", sequentialUnit}, ""); err != nil {
++		return err
++	}
++	stage = "verify proxy and owner-aware CoA"
++	if err := a.verifySequentialPriority(ctx, plan, plan.Process); err != nil {
++		return err
++	}
++	stage = "commit RADIUS priority"
++	return atomicFile(receiptPath, plan.AfterCommit, 0600)
++}
+--- a/radius_targets.py
++++ b/radius_targets.py
+@@ -141,13 +141,14 @@
+     configured = _targets(nas, metadata.get("sequential-upstreams", "").split(","))
+     auth_port = 40000 + 2 * server_id
+     proxy_options = {f"auth-port={auth_port}", f"acct-port={auth_port + 1}"}
+-    if (configured != committed.targets or radius.get("nas-identifier") != committed.nas_id
++    if (configured.nas_ip != committed.targets.nas_ip or set(configured.hosts) != set(committed.targets.hosts)
++            or radius.get("nas-identifier") != committed.nas_id
+             or metadata.get("sequential-auth-port") != str(committed.auth_port)
+             or metadata.get("sequential-acct-port") != str(committed.acct_port)
+             or len(entries) != 1 or entries[0][0] != nas
+             or len(entries[0]) != 4 or set(entries[0][2:]) != proxy_options):
+         raise RadiusTargetError("Applied sequential RADIUS configuration disagrees with its commit")
+-    return configured
++    return committed.targets
+ 
+ 
+ def resolve_applied_radius_targets(pppoe_state, read_config, *, sequential_commit=None,
+--- a/web/app.js
++++ b/web/app.js
+@@ -781,28 +781,50 @@
+ async function reviewPPPServer(value        ,canOpen            =()=>true){
+  if(pppBusy)return;pppPlan=null;let shared=false;const originalTab=selectedDashboardTab;(byId('pppoe-confirm')                     ).disabled=true;
+  try{const {id,path,body}=pppReviewRequest(value);shared=!id;pppSelectedServer=id;pppSetBusy(true);if(shared)setPPPOptionBusy(true);const progress=shared?'Reviewing shared settings across '+pppView.servers.filter(s=>!s.disabled&&s.applied_revision>0).length+' server profiles… No settings are being applied.':'Reviewing server settings… No settings are being applied.';put('pppoe-status',progress);if(shared)put('pppoe-options-state',progress);
+- pppPlan=await configRequest         (path,body);if(!canOpen()||selectedDashboardTab!==originalTab||!dashboardCanCollect()){pppPlan=null;return}if(shared&&pppPlan.mode!=='nas-reload')throw Error('The configuration service did not return a verified no-restart NAS/RADIUS review. No activation is allowed; update or reload the dashboard.');pppPlan.all=shared;put('pppoe-dialog-title',id?'Review PPPoE activation':'Review NAS / RADIUS reload');put('pppoe-ack-text',id?'I understand this restarts this server and disconnects its sessions.':'I understand this reloads only NAS/RADIUS connection fields, keeps sessions connected, and leaves other drafts pending.');put('pppoe-confirm',id?'Activate server':'Apply without restart');byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));put('pppoe-config',pppPlan.config);put('pppoe-apply-status','');(byId('pppoe-ack')                    ).checked=false;(byId('pppoe-confirm')                     ).disabled=true;put('pppoe-status','Review ready. No settings have been activated.');if(shared)put('pppoe-options-state','Review ready. No settings have been activated.');pppDialog.showModal()
++ pppPlan=await configRequest         (path,body);
++ if(!canOpen()||selectedDashboardTab!==originalTab||!dashboardCanCollect()){pppPlan=null;return}
++ if(shared&&pppPlan.mode!=='nas-reload')throw Error('The configuration service did not return a verified no-restart NAS/RADIUS review. No activation is allowed; update or reload the dashboard.');
++ pppPlan.all=shared;
++ const orderOnly=shared&&pppPlan.order_only===true;
++ put('pppoe-dialog-title',orderOnly?'Review RADIUS login priority':id?'Review PPPoE activation':'Review NAS / RADIUS reload');
++ put('pppoe-ack-text',orderOnly?'I understand the RADIUS proxy briefly restarts. PPPoE sessions stay connected and keep their current RADIUS server.':id?'I understand this restarts this server and disconnects its sessions.':'I understand this reloads only NAS/RADIUS connection fields, keeps sessions connected, and leaves other drafts pending.');
++ put('pppoe-confirm',orderOnly?'Apply RADIUS priority':id?'Activate server':'Apply without restart');
++ byId('pppoe-changes').replaceChildren(...pppPlan.changes.map(v=>text('li',v)));
++ put('pppoe-config',pppPlan.config||'');
++ put('pppoe-apply-status','');
++ (byId('pppoe-ack')                    ).checked=false;
++ (byId('pppoe-confirm')                     ).disabled=true;
++ put('pppoe-status','Review ready. No settings have been activated.');
++ if(shared)put('pppoe-options-state','Review ready. No settings have been activated.');
++ pppDialog.showModal()
+  }catch(error){pppPlan=null;if(dashboardIsPause(error))return;const timedOut=error instanceof Error&&(error.name==='TimeoutError'||/timed out/i.test(error.message));const e=timedOut?new Error('Review timed out before completion. No settings were activated. Reload PPPoE settings and review again.'):error;if(shared){const message=(e         ).message||String(e);put('pppoe-options-state',message);put('pppoe-status',message);handlePPPOptionError(e               ,0);return}if(e instanceof Error&&e.message==='Invalid or oversized request')pppError(Error('The review request was rejected. Reload the PPPoE tab and try Review again.'),pppServerForm);else pppError(e,pppServerForm)
+  }finally{pppSetBusy(false);if(shared)setPPPOptionBusy(false)}
+ }
+ byId('pppoe-ack').addEventListener('change',()=>{(byId('pppoe-confirm')                     ).disabled=pppBusy||!pppPlan||!(byId('pppoe-ack')                    ).checked});byId('pppoe-cancel').addEventListener('click',()=>{pppDialog.close();pppPlan=null});pppDialog.addEventListener('cancel',e=>{if(pppBusy)e.preventDefault();else pppPlan=null});
+ async function applyReviewedPPPServer(){
+  const plan=pppPlan;
+- if(pppBusy||!plan||!(byId('pppoe-ack')).checked)return;
++ if(pppBusy||!plan||!(byId('pppoe-ack')                    ).checked)return;
+  const reloadOnly=plan.mode==='nas-reload';
+- const confirm=byId('pppoe-confirm');
+- const cancel=byId('pppoe-cancel');
++ const orderOnly=reloadOnly&&plan.all&&plan.order_only===true;
++ const confirm=byId('pppoe-confirm')                     ;
++ const cancel=byId('pppoe-cancel')                     ;
+  pppSetBusy(true);
+  confirm.disabled=true;
+  cancel.disabled=true;
+- if(reloadOnly)put('pppoe-apply-status','Applying the reviewed RADIUS settings. This may take a few minutes.');
++ if(reloadOnly)put('pppoe-apply-status',orderOnly?'Applying the reviewed RADIUS login priority…':'Applying the reviewed RADIUS settings. This may take a few minutes.');
+  try{
+-  pppView=await configRequest(plan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:plan.token,confirm:true});
++  pppView=await configRequest         (plan.all?'/api/pppoe/apply-all':'/api/pppoe/apply',{token:plan.token,confirm:true});
+   pppDialog.close();
+   pppPlan=null;
+   renderPPPView();
+-  put('pppoe-status',reloadOnly?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');
+-  if(reloadOnly)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.');
++  if(orderOnly){
++   const message='RADIUS login priority updated. Existing session ownership is preserved.';
++   put('pppoe-status',message);
++   put('pppoe-options-state',message);
++  }else{
++   put('pppoe-status',reloadOnly?'NAS/RADIUS connection reloaded without PPPoE restarts. Other server drafts remain pending. Verify authentication and accounting.':'Saved settings activated. Test subscriber login, accounting and upstream connectivity.');
++   if(reloadOnly)put('pppoe-options-state','NAS/RADIUS connection reloaded. Other shared/server settings require separate server review.');
++  }
+  }catch(error){
+   pppPlan=null;
+   const message=error instanceof Error?error.message:String(error);
+@@ -2638,7 +2660,7 @@
+ let radiusBackupDraft               =[],radiusBackupEditing=-1,radiusBackupBusy=true;
+ const radiusBackupBox=document.createElement('section');
+ radiusBackupBox.className='panel';
+-radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. NetFlow can mirror traffic records to active RADIUS servers when enabled below. RADIUS database replication is configured separately. Save stores a draft; Review without restart is a separate activation. Multi-server activation briefly refreshes the CoA relay, keeping PPPoE running.</p></details></div><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
++radiusBackupBox.innerHTML='<div class="setup-actions"><strong>Backup RADIUS servers</strong><button type="button" id="radius-backup-add">Add backup</button><details><summary aria-label="Help: RADIUS replicas">!</summary><p>Primary and backups use the shared NAS identity, authentication/accounting ports, NAS secret and CoA secret above. Outage mode requires matching replicas and treats a healthy rejection as final. Sequential mode tries each backup after any rejection or timeout; disabled, expired or differently configured primary accounts can be accepted by a backup. Accounting and CoA follow the accepting server. NetFlow can mirror traffic records to active RADIUS servers when enabled below. RADIUS database replication is configured separately. Save stores a draft. Use Review without restart to see which services a change affects.</p></details></div><p id="radius-applied-primary" role="status"></p><div class="scroll"><table><thead><tr><th>Backup IP</th><th>Draft state</th><th>Actions</th></tr></thead><tbody id="radius-backup-rows"></tbody></table></div><p id="radius-backup-status" role="status"></p>';
+ byId('pppoe-connection-view').append(radiusBackupBox);
+ const radiusBackupDialog=document.createElement('dialog');
+ radiusBackupDialog.id='radius-backup-dialog';
+@@ -2649,8 +2671,10 @@
+ function readRadiusBackups(){return radiusBackupDraft.map(b=>({...b}))}
+ function setRadiusBackupBusy(busy        ){radiusBackupBusy=busy;renderRadiusBackups();if(busy&&radiusBackupDialog.open)radiusBackupDialog.close()}
+ function renderRadiusBackups(){
+- const rows=byId('radius-backup-rows');rows.replaceChildren();const sequential=pppOptionField('radius_reject_fallback').checked;const readyLabel=pppOptionField('radius_replicas_ready').closest('label');if(readyLabel)readyLabel.hidden=sequential;
++ const rows=byId('radius-backup-rows');rows.replaceChildren();const sequential=(pppOptionField('radius_reject_fallback')                    ).checked;const readyLabel=pppOptionField('radius_replicas_ready').closest('label');if(readyLabel)readyLabel.hidden=sequential;
+  (byId('radius-backup-add')                     ).disabled=radiusBackupBusy||radiusBackupDraft.length>=7;
++ const primary=pppView.radius_applied_primary;
++ put('radius-applied-primary',primary?'Applied primary · '+primary:'Applied primary unavailable');
+  const appliedBackups=new Set(pppView.radius_applied_backups);
+  for(const [index,b] of radiusBackupDraft.entries()){
+   const active=appliedBackups.has(b.host);
+@@ -2687,7 +2711,6 @@
+ 
+ for(const key of ['radius_host','auth_port','acct_port','secret','nas_ip','nas_id','coa_secret','coa_port'])pppOptionField(key).addEventListener('input',()=>{(pppOptionField('radius_replicas_ready')                    ).checked=false});
+ byId('pppoe-options-recommended').addEventListener('click',()=>{(pppOptionField('radius_replicas_ready')                    ).checked=false});
+-
+ 
+ pppOptionField('radius_reject_fallback').addEventListener('input',()=>{pppOptionField('radius_replicas_ready').checked=false;renderRadiusBackups()});
+ 
