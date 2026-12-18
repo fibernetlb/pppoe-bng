@@ -1,0 +1,1007 @@
+--- a/config_agent.go
++++ b/config_agent.go
+@@ -23,6 +23,8 @@
+ const configState = "/var/lib/isp-dashboard-config"
+ 
+ type configAgent struct {
++	nexusSourcesEvidenceMu     sync.Mutex
++	nexusSourcesEvidenceLast   time.Time
+ 	netflowRadiusPending       *netflowRadiusReview
+ 	netflowRadiusInspect       func(context.Context, ...string) ([]byte, error)
+ 	sequentialTestExecutable func()(string,error)
+@@ -198,6 +200,10 @@
+ 	return nil
+ }
+ func (a *configAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	if r.URL.Path == nexusSourcesEvidencePath {
++		a.serveNexusSourceEvidence(w, r)
++		return
++	}
+  if r.URL.Path == "/api/radius-log/sample" { a.handleRadiusLog(w,r); return }
+ 	if r.URL.Path == "/api/updates" || strings.HasPrefix(r.URL.Path, "/api/updates/") {
+ 		a.handleSoftwareUpdates(w, r)
+@@ -531,7 +537,7 @@
+ 	if e = os.Chmod(configSocket, 0660); e != nil {
+ 		log.Fatal(e)
+ 	}
+-	server := &http.Server{Handler: a, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
++	server := &http.Server{Handler: a, ConnContext: nexusPeerContext, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+ 	log.Fatal(server.Serve(l))
+ }
+ func snapshotDigest(s NetworkSnapshot) string {
+--- a/main.go
++++ b/main.go
+@@ -720,6 +720,7 @@
+ 	c := &Collector{cli: cli}
+ 	go c.loop()
+ 	nexus := newNexusLiveAPI(onlineReadSessions, nexusConfigProxy(nexusAgentSocket))
++	nexus.sourceAgent = nexusConfigProxy(configSocket)
+ 	go nexus.loop()
+ 	securedLegacy, e := managementAccess(auth(user, password, handler(c, nexus)))
+ 	if e != nil {
+--- a/nexus_live_api.go
++++ b/nexus_live_api.go
+@@ -63,6 +63,8 @@
+  mu sync.RWMutex
+  read nexusSessionRead
+  agent nexusAgentRequest
++ sourceAgent nexusAgentRequest
++ sourcesCache nexusSourceCache
+  credentials func() (nexusCredentials,error)
+  enabled func() (bool,error)
+  setEnabled func(bool) error
+@@ -87,7 +89,7 @@
+ var nexusInterfaceName=regexp.MustCompile(`^ppp[0-9]{1,12}$`)
+ var nexusSID=regexp.MustCompile(`^[!-~]{1,128}$`)
+ var nexusUsername=regexp.MustCompile(`^[A-Za-z0-9._@-]{1,64}$`)
+-func nexusValidIdentity(value nexusIdentity) bool { return value.Instance>=1&&value.Instance<=38&&nexusSID.MatchString(value.SID)&&!strings.Contains(value.SID,"|")&&nexusPlainUsername(value.Username) }
++func nexusValidIdentity(value nexusIdentity) bool { return value.Instance>=1&&value.Instance<=nexusSourceCount&&nexusSID.MatchString(value.SID)&&!strings.Contains(value.SID,"|")&&nexusPlainUsername(value.Username) }
+ 
+ func nexusPrivateRead(path string,owner uint32,mode os.FileMode,maximum int64)([]byte,os.FileInfo,error){
+  before,e:=os.Lstat(path);if e!=nil{return nil,nil,nexusError("configuration_unavailable")};st,ok:=before.Sys().(*syscall.Stat_t)
+@@ -133,6 +135,7 @@
+ func(a *nexusLiveAPI)status()map[string]any{enabled,e:=a.enabled();a.mu.RLock();at,frame,demand:=a.at,a.frame,a.demandAt;a.mu.RUnlock();state:="disabled";ok,failed:=0,0;for _,row:=range frame.Instances{if row.Status=="ok"{ok++}else{failed++}};if e!=nil{state="configuration_error"}else if enabled{state="idle";if !demand.IsZero()&&a.now().Sub(demand)<4*time.Second{state="starting";if !at.IsZero(){state="live";_,fresh:=nexusFrameWithAge(frame,a.now().Sub(a.start));if !fresh||ok==0{state="unavailable"}}}};var observed any;if !at.IsZero(){observed=at.UTC().Format(time.RFC3339Nano)};return map[string]any{"enabled":enabled,"interval_seconds":1,"health":map[string]any{"state":state,"last_observed_at":observed,"instances_ok":ok,"instances_failed":failed}}}
+ func(a *nexusLiveAPI)remote(w http.ResponseWriter,r *http.Request){
+  if r.URL.RawQuery!=""{nexusFail(w,400,"invalid_request");return};path:=strings.TrimPrefix(r.URL.Path,nexusNamespace)
++ if path=="/sources"{a.serveSources(w,r);return}
+  if path=="/status"&&r.Method=="GET"{nexusJSON(w,200,a.status());return}
+  if path=="/counters"&&r.Method=="GET"{enabled,e:=a.enabled();a.mu.Lock();frame,at:=a.frame,a.at;if enabled{a.demandAt=a.now()};a.mu.Unlock();if e!=nil{nexusFail(w,503,"configuration_unavailable");return};if !enabled{frame=nexusFrame{Schema:1,Epoch:frame.Epoch,Sequence:frame.Sequence,Enabled:false,FrameAgeNS:"0",Instances:[]nexusInstance{}}}else{var fresh bool;frame,fresh=nexusFrameWithAge(frame,a.now().Sub(a.start));if at.IsZero()||!fresh{nexusFail(w,503,"counters_unavailable");return}};nexusJSON(w,200,frame);return}
+  if path=="/settings"&&r.Method=="PATCH"{var body struct{Enabled *bool `json:"enabled"`};if nexusBody(w,r,[]string{"enabled"},&body)!=nil||body.Enabled==nil{nexusFail(w,400,"invalid_request");return};if a.setEnabled(*body.Enabled)!=nil{nexusFail(w,503,"configuration_unavailable");return};nexusJSON(w,200,a.status());return}
+@@ -156,16 +159,16 @@
+  if !header{return nil,nexusError("CLI_PROTOCOL")};return rows,nil
+ }
+ func nexusFrameWithAge(frame nexusFrame,elapsed time.Duration)(nexusFrame,bool){
+- if elapsed<0||!frame.Enabled||len(frame.Instances)!=38{return frame,false};oldest:=uint64(elapsed);for _,entry:=range frame.Instances{sample,e:=strconv.ParseUint(entry.SampleNS,10,64);span,e2:=strconv.ParseUint(entry.SpanNS,10,64);if e!=nil||e2!=nil||sample<span/2||sample-span/2>uint64(elapsed){return frame,false};start:=sample-span/2;if start<oldest{oldest=start}};age:=uint64(elapsed)-oldest;if age>=uint64(4*time.Second){return frame,false};frame.FrameAgeNS=strconv.FormatUint(age,10);return frame,true
++ if elapsed<0||!frame.Enabled||len(frame.Instances)!=nexusSourceCount{return frame,false};oldest:=uint64(elapsed);for _,entry:=range frame.Instances{sample,e:=strconv.ParseUint(entry.SampleNS,10,64);span,e2:=strconv.ParseUint(entry.SpanNS,10,64);if e!=nil||e2!=nil||sample<span/2||sample-span/2>uint64(elapsed){return frame,false};start:=sample-span/2;if start<oldest{oldest=start}};age:=uint64(elapsed)-oldest;if age>=uint64(4*time.Second){return frame,false};frame.FrameAgeNS=strconv.FormatUint(age,10);return frame,true
+ }
+ func(a *nexusLiveAPI)resetFrame(enabled bool){a.mu.Lock();defer a.mu.Unlock();if a.frame.Enabled==enabled{return};raw:=make([]byte,16);if _,e:=rand.Read(raw);e!=nil{return};id:=hex.EncodeToString(raw);a.epoch=id[:8]+"-"+id[8:12]+"-"+id[12:16]+"-"+id[16:20]+"-"+id[20:];a.frame=nexusFrame{Schema:1,Epoch:a.epoch,Enabled:enabled,FrameAgeNS:"0",Instances:[]nexusInstance{}};a.at=time.Time{}}
+ func(a *nexusLiveAPI)collect(){
+- enabled,e:=a.enabled();if e!=nil{return};a.resetFrame(enabled);if !enabled||a.read==nil{return};a.mu.RLock();epoch,demand:=a.epoch,a.demandAt;a.mu.RUnlock();if demand.IsZero()||a.now().Sub(demand)>=4*time.Second{return};before,e:=a.interfaces();if e!=nil{return};indexes:=map[string]int{};for _,link:=range before{indexes[link.Name]=link.Index};ctx,cancel:=context.WithTimeout(context.Background(),850*time.Millisecond);defer cancel();entries:=make([]nexusInstance,38);var wg sync.WaitGroup;slots:=make(chan struct{},4)
++ enabled,e:=a.enabled();if e!=nil{return};a.resetFrame(enabled);if !enabled||a.read==nil{return};a.mu.RLock();epoch,demand:=a.epoch,a.demandAt;a.mu.RUnlock();if demand.IsZero()||a.now().Sub(demand)>=4*time.Second{return};before,e:=a.interfaces();if e!=nil{return};indexes:=map[string]int{};for _,link:=range before{indexes[link.Name]=link.Index};ctx,cancel:=context.WithTimeout(context.Background(),850*time.Millisecond);defer cancel();entries:=make([]nexusInstance,nexusSourceCount);var wg sync.WaitGroup;slots:=make(chan struct{},4)
+  for i:=range entries{wg.Add(1);go func(i int){defer wg.Done();item:=nexusInstance{Instance:i+1,Status:"unavailable",Sessions:[]nexusCounter{}};code:="CLI_UNAVAILABLE";start:=a.now();select{case slots<-struct{}{}:defer func(){<-slots}();start=a.now();call,stop:=context.WithTimeout(ctx,200*time.Millisecond);raw,err:=a.read(call,2001+i,"show sessions "+nexusColumns);stop();if err==nil{if rows,err:=nexusParseCounters(raw,indexes);err==nil{item.Status="ok";item.Sessions=rows}else{code="CLI_PROTOCOL"}};case <-ctx.Done():code="CLI_TIMEOUT"};end:=a.now();item.SampleNS=strconv.FormatInt(start.Add(end.Sub(start)/2).Sub(a.start).Nanoseconds(),10);item.SpanNS=strconv.FormatInt(end.Sub(start).Nanoseconds(),10);if item.Status!="ok"{item.ErrorCode=&code};entries[i]=item}(i)};wg.Wait()
+  after,e:=a.interfaces();if e!=nil{return};fresh:=map[string]int{};for _,link:=range after{fresh[link.Name]=link.Index};count:=0;allIf:=map[string]bool{};for i:=range entries{for _,row:=range entries[i].Sessions{if fresh[row.IfName]!=row.IfIndex||allIf[row.IfName]{code:="INTERFACE_UNAVAILABLE";entries[i].Status="unavailable";entries[i].ErrorCode=&code;entries[i].Sessions=[]nexusCounter{};break};allIf[row.IfName]=true};count+=len(entries[i].Sessions)};if count>nexusMaxRows{return};a.mu.Lock();defer a.mu.Unlock();if a.epoch!=epoch||!a.frame.Enabled{return};next,valid:=nexusFrameWithAge(nexusFrame{Schema:1,Epoch:a.epoch,Sequence:a.frame.Sequence+1,Enabled:true,Instances:entries},a.now().Sub(a.start));if !valid{return};raw,_:=json.Marshal(next);if len(raw)<=nexusMaxFrame{a.frame=next;a.at=a.now()}
+ }
+ func(a *nexusLiveAPI)loop(){a.collect();ticker:=time.NewTicker(time.Second);defer ticker.Stop();for range ticker.C{a.collect()}}
+-func nexusConfigProxy(socket string)nexusAgentRequest{client:=&http.Client{Timeout:6*time.Second,Transport:&http.Transport{DialContext:func(ctx context.Context,_,_ string)(net.Conn,error){return (&net.Dialer{Timeout:time.Second}).DialContext(ctx,"unix",socket)},MaxIdleConns:2,MaxIdleConnsPerHost:2}};return func(ctx context.Context,path string,body []byte)(int,[]byte,error){if path!="/api/nexus-live-traffic/settings"&&path!="/api/nexus-live-traffic/credentials"&&path!="/api/nexus-live-traffic/ping"&&path!="/api/nexus-live-traffic/torch"{return 0,nil,nexusError("invalid_request")};req,e:=http.NewRequestWithContext(ctx,"POST","http://config-agent"+path,bytes.NewReader(body));if e!=nil{return 0,nil,e};req.Header.Set("Content-Type","application/json");res,e:=client.Do(req);if e!=nil{return 0,nil,nexusError("agent_unavailable")};defer res.Body.Close();raw,e:=io.ReadAll(io.LimitReader(res.Body,(256<<10)+1));if e!=nil||len(raw)>256<<10{return 0,nil,nexusError("agent_unavailable")};return res.StatusCode,raw,nil}}
++func nexusConfigProxy(socket string)nexusAgentRequest{client:=&http.Client{Timeout:6*time.Second,Transport:&http.Transport{DialContext:func(ctx context.Context,_,_ string)(net.Conn,error){return (&net.Dialer{Timeout:time.Second}).DialContext(ctx,"unix",socket)},MaxIdleConns:2,MaxIdleConnsPerHost:2}};return func(ctx context.Context,path string,body []byte)(int,[]byte,error){isEvidence:=socket==configSocket&&path==nexusSourcesEvidencePath;if !isEvidence&&path!="/api/nexus-live-traffic/settings"&&path!="/api/nexus-live-traffic/credentials"&&path!="/api/nexus-live-traffic/ping"&&path!="/api/nexus-live-traffic/torch"{return 0,nil,nexusError("invalid_request")};req,e:=http.NewRequestWithContext(ctx,"POST","http://config-agent"+path,bytes.NewReader(body));if e!=nil{return 0,nil,e};req.Header.Set("Content-Type","application/json");res,e:=client.Do(req);if e!=nil{return 0,nil,nexusError("agent_unavailable")};defer res.Body.Close();limit:=256<<10;if isEvidence{limit=nexusMaxFrame};raw,e:=io.ReadAll(io.LimitReader(res.Body,int64(limit)+1));if e!=nil||len(raw)>limit{return 0,nil,nexusError("agent_unavailable")};return res.StatusCode,raw,nil}}
+ 
+ // Kept separate so tests can check credentials without touching any live path.
+ func nexusReplaceCredentials(old nexusCredentials,username,password string)(nexusCredentials,error){if !nexusUsername.MatchString(username)||username==os.Getenv("DASHBOARD_USER"){return old,nexusError("invalid_request")};old.Username=username;if password!=""{if len(password)<16||len(password)>256{return old,nexusError("invalid_request")};salt:=make([]byte,32);if _,e:=rand.Read(salt);e!=nil{return old,nexusError("configuration_unavailable")};old.Salt=hex.EncodeToString(salt);old.Iterations=200000;old.PasswordHash=hex.EncodeToString(nexusPasswordHash(password,salt,old.Iterations))};return old,nil}
+--- /dev/null
++++ b/nexus_source_local.go
+@@ -0,0 +1,307 @@
++package main
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"sort"
++	"strconv"
++	"strings"
++	"syscall"
++	"time"
++	"unicode/utf8"
++)
++
++const nexusLocalMarkerRoot = "/run/isp-local-auth"
++const nexusLocalMarkerLimit = 5000
++
++type nexusLocalProcess struct {
++	pid   int
++	start uint64
++}
++
++func nexusReadLocalSources(ctx context.Context, instances []nexusSourceInstance) {
++	nexusGatherLocalSources(ctx, instances, nexusReadSourceProcesses, nexusReadSourceTarget, nexusLocalMarkerRoot)
++}
++
++func nexusGatherLocalSources(ctx context.Context, instances []nexusSourceInstance,
++	processes func(context.Context) [nexusSourceCount]nexusLocalProcess,
++	target func(int) *string, markerRoot string,
++) {
++	for i := range instances {
++		instances[i].Target = nil
++		instances[i].LocalKnown = false
++		instances[i].Local = []nexusLocalMarker{}
++	}
++	if len(instances) != nexusSourceCount || ctx.Err() != nil {
++		return
++	}
++	before := processes(ctx)
++	afterRead := make([]nexusSourceInstance, len(instances))
++	root, _ := nexusOpenMarkerDirectory(-1, markerRoot)
++	if root != nil {
++		defer root.Close()
++	}
++	remaining := nexusMaxRows
++	for i, item := range instances {
++		if ctx.Err() != nil {
++			return
++		}
++		if item.Instance != i+1 || before[i].pid <= 1 {
++			continue
++		}
++		afterRead[i].Target = target(item.Instance)
++		if root == nil {
++			continue
++		}
++		child, err := nexusOpenMarkerDirectory(int(root.Fd()), strconv.Itoa(before[i].pid))
++		if os.IsNotExist(err) {
++			afterRead[i].LocalKnown = true
++			continue
++		}
++		if err != nil {
++			continue
++		}
++		rows, ok := nexusReadProcessMarkers(ctx, child, before[i].pid, &remaining)
++		child.Close()
++		if ok {
++			afterRead[i].LocalKnown = true
++			afterRead[i].Local = rows
++		}
++	}
++	after := processes(ctx)
++	if ctx.Err() != nil {
++		return
++	}
++	for i, item := range afterRead {
++		// Matching the PID alone would accept a process replaced during the read.
++		if before[i].pid <= 1 || before[i] != after[i] {
++			continue
++		}
++		instances[i].Target = item.Target
++		instances[i].LocalKnown = item.LocalKnown
++		if len(item.Local) > 0 {
++			instances[i].Local = item.Local
++		}
++	}
++}
++
++func nexusReadSourceProcesses(parent context.Context) [nexusSourceCount]nexusLocalProcess {
++	ctx, cancel := context.WithTimeout(parent, 300*time.Millisecond)
++	defer cancel()
++	args := []string{"show", "--no-pager", "--property=Id", "--property=MainPID",
++		"--property=ExecMainStartTimestampMonotonic", "--property=ActiveState"}
++	for i := 1; i <= nexusSourceCount; i++ {
++		args = append(args, pppUnitName(i))
++	}
++	cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", args...)
++	out := &nexusLimitedWriter{maximum: 16384}
++	// Hide Buffer.ReadFrom so io.Copy cannot bypass the writer's limit.
++	cmd.Stdout, cmd.Stderr = struct{ io.Writer }{out}, io.Discard
++	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "HOME=/nonexistent"}
++	cmd.WaitDelay = 50 * time.Millisecond
++	if cmd.Run() != nil || ctx.Err() != nil {
++		return [nexusSourceCount]nexusLocalProcess{}
++	}
++	return nexusParseSourceProcesses(out.String())
++}
++
++func nexusParseSourceProcesses(raw string) [nexusSourceCount]nexusLocalProcess {
++	var result, invalid [nexusSourceCount]nexusLocalProcess
++	seen, pids := map[int]bool{}, map[int]bool{}
++	for _, block := range strings.Split(strings.TrimSpace(raw), "\n\n") {
++		properties := map[string]string{}
++		for _, line := range strings.Split(block, "\n") {
++			name, value, ok := strings.Cut(line, "=")
++			if !ok || value == "" || properties[name] != "" {
++				return invalid
++			}
++			properties[name] = value
++		}
++		unit := properties["Id"]
++		id, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(unit, "isp-pppoe-server-"), ".service"))
++		pid, pidErr := strconv.Atoi(properties["MainPID"])
++		start, startErr := strconv.ParseUint(properties["ExecMainStartTimestampMonotonic"], 10, 64)
++		if len(properties) != 4 || err != nil || id < 1 || id > nexusSourceCount || seen[id] || unit != pppUnitName(id) ||
++			pidErr != nil || pid < 0 || pid > 4194304 || startErr != nil || properties["ActiveState"] == "" {
++			return invalid
++		}
++		seen[id] = true
++		if properties["ActiveState"] != "active" {
++			continue
++		}
++		if pid <= 1 || start == 0 || pids[pid] {
++			return invalid
++		}
++		pids[pid] = true
++		result[id-1] = nexusLocalProcess{pid: pid, start: start}
++	}
++	return result
++}
++
++func nexusReadSourceTarget(instance int) *string {
++	if _, err := os.Lstat("/var/lib/isp-dashboard-config/nas-reload-pending.json"); !os.IsNotExist(err) {
++		return nil
++	}
++	path := fmt.Sprintf("/etc/accel-ppp/servers/%d/accel-ppp.conf", instance)
++	raw, _, err := nexusPrivateRead(path, 0, 0600, 128<<10)
++	if err != nil {
++		return nil
++	}
++	return nexusSourceTarget(raw, instance)
++}
++
++func nexusSourceTarget(raw []byte, instance int) *string {
++	if instance < 1 || instance > nexusSourceCount || len(raw) == 0 || len(raw) > 128<<10 || !utf8.Valid(raw) {
++		return nil
++	}
++	values := map[string]string{}
++	sections := map[string]bool{}
++	var section string
++	radiusModule := false
++	for _, line := range strings.Split(string(raw), "\n") {
++		line = strings.TrimSpace(line)
++		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
++			continue
++		}
++		if strings.ContainsRune(line, 0) {
++			return nil
++		}
++		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
++			section = strings.TrimSuffix(strings.TrimPrefix(line, "["), "]")
++			switch section {
++			case "modules", "cli", "radius", "dashboard-radius":
++				if sections[section] {
++					return nil
++				}
++				sections[section] = true
++			}
++			continue
++		}
++		if section == "modules" && (line == "radius" || line == "/opt/isp-dashboard/accel-modules/libradius-dashboard.so") {
++			radiusModule = true
++		}
++		name, value, ok := strings.Cut(line, "=")
++		if !ok {
++			continue
++		}
++		key := section + "." + strings.TrimSpace(name)
++		switch key {
++		case "cli.tcp", "radius.server", "radius.nas-ip-address", "radius.bind", "dashboard-radius.shared",
++			"dashboard-radius.sequential", "dashboard-radius.sequential-upstreams":
++			if _, exists := values[key]; exists {
++				// More than one native server makes a single target hint ambiguous.
++				return nil
++			}
++			values[key] = strings.TrimSpace(value)
++		}
++	}
++	nas := values["radius.nas-ip-address"]
++	server := strings.Split(values["radius.server"], ",")
++	if !radiusModule || values["cli.tcp"] != "127.0.0.1:"+strconv.Itoa(2000+instance) ||
++		!nexusSourcesIP(nas, true) || values["radius.bind"] != nas || len(server) < 2 || server[1] == "" {
++		return nil
++	}
++	host := server[0]
++	sequential, hasSequential := values["dashboard-radius.sequential"]
++	upstreams, hasUpstreams := values["dashboard-radius.sequential-upstreams"]
++	if hasSequential || hasUpstreams {
++		if sequential != "1" || values["dashboard-radius.shared"] != "1" || host != nas || len(server) != 4 ||
++			server[2] != "auth-port="+strconv.Itoa(40000+2*instance) || server[3] != "acct-port="+strconv.Itoa(40001+2*instance) {
++			return nil
++		}
++		host = upstreams
++	}
++	// A multi-host upstream list is intentionally not representable as a hint.
++	if host == nas || !nexusSourcesIP(host, true) {
++		return nil
++	}
++	return &host
++}
++
++func nexusOpenMarkerDirectory(parent int, name string) (*os.File, error) {
++	flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC | syscall.O_DIRECTORY | syscall.O_NONBLOCK
++	var fd int
++	var err error
++	if parent < 0 {
++		fd, err = syscall.Open(name, flags, 0)
++	} else {
++		fd, err = syscall.Openat(parent, name, flags, 0)
++	}
++	if err != nil {
++		return nil, err
++	}
++	var st syscall.Stat_t
++	if syscall.Fstat(fd, &st) != nil || st.Uid != 0 || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Mode&07777 != 0700 {
++		syscall.Close(fd)
++		return nil, nexusError("markers_unavailable")
++	}
++	return os.NewFile(uintptr(fd), name), nil
++}
++
++func nexusReadProcessMarkers(ctx context.Context, dir *os.File, pid int, remaining *int) ([]nexusLocalMarker, bool) {
++	rows := []nexusLocalMarker{}
++	var before, after syscall.Stat_t
++	if syscall.Fstat(int(dir.Fd()), &before) != nil {
++		return nil, false
++	}
++	for {
++		names, err := dir.Readdirnames(64)
++		if err != nil && err != io.EOF {
++			return nil, false
++		}
++		for _, name := range names {
++			if ctx.Err() != nil || *remaining <= 0 || len(rows) >= nexusLocalMarkerLimit {
++				return nil, false
++			}
++			(*remaining)--
++			if !strings.HasSuffix(name, ".json") || !radiusSessionPattern.MatchString(strings.TrimSuffix(name, ".json")) {
++				return nil, false
++			}
++			row, ok := nexusReadLocalMarker(int(dir.Fd()), name, pid)
++			if !ok {
++				return nil, false
++			}
++			rows = append(rows, row)
++		}
++		if err == io.EOF {
++			break
++		}
++	}
++	if syscall.Fstat(int(dir.Fd()), &after) != nil || before.Ctim != after.Ctim ||
++		before.Mtim != after.Mtim || ctx.Err() != nil {
++		return nil, false
++	}
++	sort.Slice(rows, func(i, j int) bool { return rows[i].SID < rows[j].SID })
++	return rows, true
++}
++
++func nexusReadLocalMarker(dir int, name string, pid int) (nexusLocalMarker, bool) {
++	var empty nexusLocalMarker
++	flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC | syscall.O_NONBLOCK
++	fd, err := syscall.Openat(dir, name, flags, 0)
++	if err != nil {
++		return empty, false
++	}
++	file := os.NewFile(uintptr(fd), name)
++	defer file.Close()
++	var st, after syscall.Stat_t
++	if syscall.Fstat(fd, &st) != nil || st.Uid != 0 || st.Mode&syscall.S_IFMT != syscall.S_IFREG ||
++		st.Mode&07777 != 0600 || st.Nlink != 1 || st.Size < 1 || st.Size > 4096 {
++		return empty, false
++	}
++	raw, err := io.ReadAll(io.LimitReader(file, 4097))
++	if err != nil || int64(len(raw)) != st.Size || !utf8.Valid(raw) || syscall.Fstat(fd, &after) != nil || after.Ctim != st.Ctim {
++		return empty, false
++	}
++	var value LocalAuthMarker
++	if nexusDecode(raw, []string{"version", "username", "session_id", "nas_pid"}, &value) != nil ||
++		value.Version != 1 || value.NASPID != pid || name != value.SessionID+".json" ||
++		value.SessionID == "." || value.SessionID == ".." || !nexusPlainUsername(value.Username) ||
++		strings.ContainsRune(value.Username, utf8.RuneError) {
++		return empty, false
++	}
++	return nexusLocalMarker{SID: value.SessionID, Username: value.Username}, true
++}
+--- /dev/null
++++ b/nexus_source_owners.go
+@@ -0,0 +1,69 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	_ "embed"
++	"encoding/json"
++	"io"
++	"os"
++	"os/exec"
++	"strconv"
++	"time"
++)
++
++//go:embed nexus_source_owners.py
++var nexusProxyOwnerProgram string
++
++// The source handler must intersect each row with its verified live CLI
++// sample. In particular, an ownership row alone does not prove a session is up.
++type nexusDBOwner struct {
++	Instance int    `json:"instance"`
++	SID      string `json:"sid"`
++	Username string `json:"username"`
++	IP       string `json:"ip"`
++	Owner    string `json:"owner"`
++}
++
++func nexusReadProxyOwners(parent context.Context) []nexusDBOwner {
++	if os.Geteuid() != 0 || parent.Err() != nil {
++		return nil
++	}
++	ctx, cancel := context.WithTimeout(parent, 850*time.Millisecond)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", nexusProxyOwnerProgram, strconv.Itoa(nexusSourceCount))
++	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C", "LC_ALL=C", "HOME=/nonexistent"}
++	out := &nexusLimitedWriter{maximum: nexusMaxFrame}
++	cmd.Stdout = struct{ io.Writer }{out}
++	cmd.Stderr = io.Discard
++	cmd.WaitDelay = 50 * time.Millisecond
++	if cmd.Run() != nil || ctx.Err() != nil {
++		return nil
++	}
++	decoder := json.NewDecoder(bytes.NewReader(out.Bytes()))
++	decoder.DisallowUnknownFields()
++	var rows []nexusDBOwner
++	if decoder.Decode(&rows) != nil || decoder.Decode(new(any)) != io.EOF || len(rows) > nexusMaxRows {
++		return nil
++	}
++	type sessionKey struct {
++		instance int
++		sid      string
++	}
++	seen := make(map[sessionKey]struct{}, len(rows))
++	for _, row := range rows {
++		identity := nexusIdentity{Instance: row.Instance, SID: row.SID, Username: row.Username}
++		if !nexusValidIdentity(identity) || !nexusSourcesIP(row.IP, true) || !nexusSourcesIP(row.Owner, true) {
++			return nil
++		}
++		key := sessionKey{row.Instance, row.SID}
++		if _, duplicate := seen[key]; duplicate {
++			return nil
++		}
++		seen[key] = struct{}{}
++	}
++	if ctx.Err() != nil {
++		return nil
++	}
++	return rows
++}
+--- /dev/null
++++ b/nexus_source_owners.py
+@@ -0,0 +1,235 @@
++"""Bounded, read-only projection of the current sequential RADIUS owner DB."""
++
++from contextlib import closing
++from ipaddress import IPv4Address
++import json
++import os
++from pathlib import Path
++import socket
++import sqlite3
++import stat
++import struct
++import sys
++import time
++import unicodedata
++from uuid import UUID
++
++
++BASE = Path("/var/lib/isp-dashboard-config/radius-sequential")
++BOOT = Path("/proc/sys/kernel/random/boot_id")
++ROW_LIMIT = 10000
++FILE_LIMIT = 512 << 20
++OUTPUT_LIMIT = 4 << 20
++
++
++class Unavailable(ValueError):
++    """A complete current ownership snapshot could not be proved."""
++
++
++def _check(ok):
++    if not ok:
++        raise Unavailable()
++
++
++def _private_regular(info, maximum):
++    _check(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
++           and stat.S_IMODE(info.st_mode) == 0o600 and 0 <= info.st_size <= maximum)
++
++
++def _private_directory(path, strict):
++    info = path.lstat()
++    _check(stat.S_ISDIR(info.st_mode) and info.st_uid == 0)
++    if strict:
++        _check(stat.S_IMODE(info.st_mode) == 0o700)
++    else:
++        _check(not info.st_mode & 0o022)
++
++
++def _stamp(info, *, content=False):
++    identity = (info.st_dev, info.st_ino)
++    if content:
++        return identity + (info.st_mtime_ns, info.st_ctime_ns, info.st_size)
++    return identity
++
++
++def _unicast_ipv4(value):
++    address = IPv4Address(value)
++    _check(not address.is_loopback and not address.is_multicast and not address.is_unspecified
++           and not address.is_link_local and not address.is_reserved)
++    return str(address)
++
++
++def _json_dict(entries):
++    value = dict(entries)
++    _check(len(value) == len(entries))
++    return value
++
++
++def _commit_peers(path, state):
++    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as receipt:
++        before = os.fstat(receipt.fileno())
++        maximum = 256 << 10
++        _private_regular(before, maximum)
++        record = receipt.read(maximum + 1)
++        _check(len(record) <= maximum and _stamp(before, content=True) == _stamp(path.lstat(), content=True))
++    # This private process uses only these fields. Never return or log the file.
++    commit = json.loads(record, object_pairs_hook=_json_dict)
++    _check(type(commit) is dict and commit.get("Phase") == "active")
++    cfg = commit.get("Config")
++    _check(type(cfg) is dict and type(cfg.get("schema")) is int and cfg["schema"] == 1
++           and cfg.get("state_dir") == str(state))
++    upstreams = cfg.get("upstreams")
++    _check(type(upstreams) is list and 1 <= len(upstreams) <= 8)
++    hosts = set()
++    for item in upstreams:
++        _check(type(item) is dict and type(item.get("host")) is str)
++        peer = _unicast_ipv4(item["host"])
++        _check(peer == item["host"] and peer not in hosts)
++        hosts.add(peer)
++    return hosts, _stamp(before, content=True)
++
++
++def _require_no_pending(root):
++    try:
++        (root / "nas-reload-pending.json").lstat()
++    except FileNotFoundError:
++        return
++    raise Unavailable()
++
++
++def _proc_start(pid):
++    with (Path("/proc") / str(pid) / "stat").open("rb") as process:
++        raw = process.read(8193)
++    _check(len(raw) <= 8192)
++    head, end, tail = raw.rpartition(b")")
++    parts = tail.split()
++    _check(end and head.startswith(str(pid).encode("ascii") + b" (") and len(parts) > 19
++           and parts[19].isdigit() and int(parts[19]) > 0)
++    return parts[19]
++
++
++def _proxy_identity(path, deadline):
++    before = path.lstat()
++    _check(stat.S_ISSOCK(before.st_mode) and before.st_uid == 0 and stat.S_IMODE(before.st_mode) == 0o600)
++    left = deadline - time.monotonic()
++    _check(left > 0)
++    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
++        control.settimeout(min(left, 0.15))
++        control.connect(str(path))
++        pid, uid, _ = struct.unpack("3i", control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
++        _check(pid > 1 and uid == 0)
++        start = _proc_start(pid)
++        control.sendall(b'{"op":"status"}\n')
++        with control.makefile("rb") as reader:
++            raw = reader.readline(4097)
++    _check(0 < len(raw) <= 4096 and raw.endswith(b"\n"))
++    value = json.loads(raw, object_pairs_hook=_json_dict)
++    _check(type(value) is dict and type(value.get("armed")) is bool
++           and type(value.get("active_owners")) is int and 0 <= value["active_owners"] <= 65536
++           and _stamp(before) == _stamp(path.lstat()) and start == _proc_start(pid))
++    return (*_stamp(before), pid, start)
++
++
++def _read_boot():
++    with BOOT.open("rt", encoding="ascii") as boot:
++        value = boot.read(40).strip()
++    _check(len(value) == 36 and str(UUID(value)) == value)
++    return value
++
++
++def read_db_owners(db, boot, active_peers, instances, deadline):
++    """Select only ownership display fields from one SQLite snapshot."""
++    ticks = 0
++
++    def progress():
++        nonlocal ticks
++        ticks += 1
++        return ticks > 2000 or time.monotonic() >= deadline
++
++    db.set_progress_handler(progress, 1000)
++    db.execute("PRAGMA query_only=ON")
++    db.execute("PRAGMA trusted_schema=OFF")
++    db.execute("BEGIN")
++    _check(db.execute("PRAGMA application_id").fetchone() == (0x424E4752,)
++           and db.execute("PRAGMA user_version").fetchone() == (1,))
++    tables = dict(db.execute("SELECT name, type FROM sqlite_schema WHERE name IN ('meta', 'routes')"))
++    _check(tables == {"meta": "table", "routes": "table"})
++    metadata = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('boot', 'committed')"))
++    _check(metadata == {"boot": boot, "committed": "true"})
++    rows = db.execute(
++        "SELECT server, sid, username, ip, owner FROM routes "
++        "WHERE stopped=0 AND sid IS NOT NULL AND server BETWEEN 1 AND ? LIMIT ?",
++        (instances, ROW_LIMIT + 1),
++    )
++    seen, owners = set(), {}
++    for number, (instance, sid_raw, user_raw, ip_raw, owner) in enumerate(rows, 1):
++        _check(time.monotonic() < deadline and number <= ROW_LIMIT)
++        if (type(instance) is not int or not 1 <= instance <= instances or type(sid_raw) is not bytes
++                or not 1 <= len(sid_raw) <= 128 or any(byte < 33 or byte > 126 or byte == 124 for byte in sid_raw)):
++            continue
++        sid = sid_raw.decode("ascii")
++        key = (instance, sid)
++        if key in seen:
++            # A second active row excludes both rows, even if one row has an
++            # invalid address, username or no longer configured owner.
++            owners.pop(key, None)
++            continue
++        seen.add(key)
++        if (type(user_raw) is not bytes or not 1 <= len(user_raw) <= 253
++                or type(ip_raw) is not bytes or len(ip_raw) != 4 or type(owner) is not str or owner not in active_peers):
++            continue
++        try:
++            username = user_raw.decode("utf-8")
++            ip = _unicast_ipv4(ip_raw)
++        except ValueError:
++            continue
++        if any(unicodedata.category(char) == "Cc" for char in username):
++            continue
++        owners[key] = {"instance": instance, "sid": sid, "username": username, "ip": ip, "owner": owner}
++    return list(owners.values())
++
++
++def _complete_snapshot(instances, deadline):
++    base, state = BASE, BASE / "state"
++    _private_directory(base.parent, False)
++    _private_directory(base, True)
++    _private_directory(state, True)
++    _require_no_pending(base.parent)
++    receipt, control = base / "committed.json", state / "control.sock"
++    peers, receipt_stamp = _commit_peers(receipt, state)
++    process = _proxy_identity(control, deadline)
++    boot = _read_boot()
++    path = state / "owners.sqlite"
++    # Require the live WAL and its shared-memory index. Never use immutable=1,
++    # which can omit newer committed owners. SQLite may acquire WAL read locks.
++    files = [path, state / "owners.sqlite-wal", state / "owners.sqlite-shm"]
++    before = [entry.lstat() for entry in files]
++    for info in before:
++        _private_regular(info, FILE_LIMIT)
++    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.07)) as db:
++        owners = read_db_owners(db, boot, peers, instances, deadline)
++    after = [entry.lstat() for entry in files]
++    for info in after:
++        _private_regular(info, FILE_LIMIT)
++    _check([_stamp(info) for info in before] == [_stamp(info) for info in after]
++           and _proxy_identity(control, deadline) == process and _read_boot() == boot
++           and _stamp(receipt.lstat(), content=True) == receipt_stamp and time.monotonic() < deadline)
++    _require_no_pending(base.parent)
++    return owners
++
++
++def main():
++    try:
++        _check(os.geteuid() == 0 and len(sys.argv) == 2)
++        instances = int(sys.argv[1])
++        _check(1 <= instances <= 128 and str(instances) == sys.argv[1])
++        result = _complete_snapshot(instances, time.monotonic() + 0.55)
++        raw = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
++        _check(len(raw) <= OUTPUT_LIMIT)
++    except (ValueError, TypeError, OSError, sqlite3.Error, RecursionError, OverflowError):
++        raw = b"[]"
++    sys.stdout.buffer.write(raw)
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null
++++ b/nexus_sources.go
+@@ -0,0 +1,295 @@
++package main
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/netip"
++	"strings"
++	"sync"
++	"time"
++	"unicode/utf8"
++)
++
++const nexusSourceCount = 38
++const nexusSourcesEvidencePath = "/api/nexus-live-traffic/source-evidence"
++const nexusSourcesFreshFor = 3 * time.Second
++
++type nexusLocalMarker struct {
++	SID      string `json:"sid"`
++	Username string `json:"username"`
++}
++
++type nexusRadiusOwner struct {
++	SID      string `json:"sid"`
++	Username string `json:"username"`
++	IP       string `json:"ip"`
++	Owner    string `json:"owner"`
++}
++
++type nexusSourceInstance struct {
++	Instance   int                `json:"instance"`
++	Target     *string            `json:"target"`
++	LocalKnown bool               `json:"local_known"`
++	Local      []nexusLocalMarker `json:"local"`
++	Radius     []nexusRadiusOwner `json:"radius"`
++}
++
++type nexusSources struct {
++	Schema    int                   `json:"schema"`
++	Instances []nexusSourceInstance `json:"instances"`
++}
++
++type nexusSourceCache struct {
++	mu          sync.Mutex
++	epoch       string
++	credentials nexusCredentials
++	at          time.Time
++	snapshot    nexusSources
++}
++
++func nexusEmptySources() nexusSources {
++	result := nexusSources{Schema: 2, Instances: make([]nexusSourceInstance, nexusSourceCount)}
++	for i := range result.Instances {
++		result.Instances[i] = nexusSourceInstance{
++			Instance: i + 1, Local: []nexusLocalMarker{}, Radius: []nexusRadiusOwner{},
++		}
++	}
++	return result
++}
++
++func nexusSourcesIP(value string, v4Only bool) bool {
++	ip, err := netip.ParseAddr(value)
++	return err == nil && ip.Zone() == "" && ip.Unmap().String() == value &&
++		(!v4Only || ip.Is4()) && ip.IsGlobalUnicast()
++}
++
++func nexusSourceIdentity(instance int, sid, username string) bool {
++	return !strings.ContainsRune(username, utf8.RuneError) &&
++		nexusValidIdentity(nexusIdentity{Instance: instance, SID: sid, Username: username})
++}
++
++func nexusValidSources(value nexusSources) bool {
++	if value.Schema != 2 || len(value.Instances) != nexusSourceCount {
++		return false
++	}
++	total := 0
++	for i, v := range value.Instances {
++		total += len(v.Local) + len(v.Radius)
++		if v.Instance != i+1 || v.Local == nil || v.Radius == nil || len(v.Local) > 5000 || len(v.Radius) > 5000 ||
++			(!v.LocalKnown && len(v.Local) > 0) || total > nexusMaxRows {
++			return false
++		}
++		if v.Target != nil && !nexusSourcesIP(*v.Target, false) {
++			return false
++		}
++		seen := make(map[string]bool, len(v.Local)+len(v.Radius))
++		for _, row := range v.Local {
++			if seen[row.SID] || !nexusSourceIdentity(v.Instance, row.SID, row.Username) {
++				return false
++			}
++			seen[row.SID] = true
++		}
++		// Nexus displays conflicts between independent evidence sources.
++		clear(seen)
++		for _, row := range v.Radius {
++			if seen[row.SID] || !nexusSourceIdentity(v.Instance, row.SID, row.Username) ||
++				!nexusSourcesIP(row.IP, true) || !nexusSourcesIP(row.Owner, true) {
++				return false
++			}
++			seen[row.SID] = true
++		}
++	}
++	return true
++}
++
++func nexusGatherSourceEvidence(ctx context.Context) nexusSources {
++	result := nexusEmptySources()
++	ownersDone := make(chan []nexusDBOwner, 1)
++	reads, cancel := context.WithTimeout(ctx, 1100*time.Millisecond)
++	defer cancel()
++	go func() { ownersDone <- nexusReadProxyOwners(reads) }()
++	nexusReadLocalSources(reads, result.Instances)
++	var owners []nexusDBOwner
++	select {
++	case owners = <-ownersDone:
++	case <-reads.Done():
++	}
++	remaining := nexusMaxRows
++	for _, v := range result.Instances {
++		remaining -= len(v.Local)
++	}
++	for _, owner := range owners {
++		i := owner.Instance - 1
++		if i < 0 || i >= len(result.Instances) || remaining <= 0 ||
++			!nexusSourceIdentity(owner.Instance, owner.SID, owner.Username) ||
++			!nexusSourcesIP(owner.IP, true) || !nexusSourcesIP(owner.Owner, true) {
++			continue
++		}
++		v := &result.Instances[i]
++		if len(v.Radius) < 5000 {
++			v.Radius = append(v.Radius, nexusRadiusOwner{SID: owner.SID, Username: owner.Username, IP: owner.IP, Owner: owner.Owner})
++			remaining--
++		}
++	}
++	return result
++}
++
++// This read-only operation is reachable only over the existing private
++// configuration socket. Its public route separately authenticates Nexus.
++func (a *configAgent) serveNexusSourceEvidence(w http.ResponseWriter, r *http.Request) {
++	peer, ok := r.Context().Value(nexusPeerKey{}).(nexusPeerIdentity)
++	if !ok || !nexusDashboardPeer(peer) {
++		nexusFail(w, 403, "forbidden")
++		return
++	}
++	if r.Method != http.MethodPost {
++		nexusFail(w, 405, "method_not_allowed")
++		return
++	}
++	if r.URL.RawQuery != "" || nexusBody(w, r, nil, &struct{}{}) != nil {
++		nexusFail(w, 400, "invalid_request")
++		return
++	}
++	config, err := nexusLoadCredentials()
++	if err != nil || !config.Enabled {
++		nexusFail(w, 409, "telemetry_disabled")
++		return
++	}
++	if !a.nexusSourcesEvidenceMu.TryLock() {
++		nexusFail(w, 429, "busy")
++		return
++	}
++	defer a.nexusSourcesEvidenceMu.Unlock()
++	if time.Since(a.nexusSourcesEvidenceLast) < time.Second {
++		nexusFail(w, 429, "busy")
++		return
++	}
++	a.nexusSourcesEvidenceLast = time.Now()
++	ctx, cancel := context.WithTimeout(r.Context(), 1400*time.Millisecond)
++	defer cancel()
++	value := nexusGatherSourceEvidence(ctx)
++	latest, err := nexusLoadCredentials()
++	if err != nil || latest != config || ctx.Err() != nil || !nexusValidSources(value) {
++		nexusFail(w, 503, "sources_unavailable")
++		return
++	}
++	raw, err := json.Marshal(value)
++	if err != nil || len(raw)+1 > nexusMaxFrame {
++		nexusFail(w, 503, "sources_unavailable")
++		return
++	}
++	nexusJSON(w, 200, value)
++}
++
++func (a *nexusLiveAPI) serveSources(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodGet {
++		nexusFail(w, 405, "method_not_allowed")
++		return
++	}
++	if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
++		nexusFail(w, 400, "invalid_request")
++		return
++	}
++	cfg, err := a.credentials()
++	if err != nil {
++		nexusFail(w, 503, "configuration_unavailable")
++		return
++	}
++	if !cfg.Enabled {
++		nexusFail(w, 409, "telemetry_disabled")
++		return
++	}
++	cache := &a.sourcesCache
++	if !cache.mu.TryLock() {
++		nexusFail(w, 429, "busy")
++		return
++	}
++	defer cache.mu.Unlock()
++
++	a.mu.RLock()
++	epoch := a.epoch
++	a.mu.RUnlock()
++	observed := a.now()
++	age := observed.Sub(cache.at)
++	evidence := cache.snapshot
++	if cache.epoch != epoch || cache.credentials != cfg || cache.at.IsZero() || age < 0 || age >= nexusSourcesFreshFor {
++		if a.sourceAgent == nil {
++			nexusFail(w, 503, "sources_unavailable")
++			return
++		}
++		ctx, cancel := context.WithTimeout(r.Context(), 1800*time.Millisecond)
++		defer cancel()
++		status, raw, err := a.sourceAgent(ctx, nexusSourcesEvidencePath, []byte("{}"))
++		evidence = nexusSources{}
++		if err != nil || status != 200 || len(raw) > nexusMaxFrame ||
++			json.Unmarshal(raw, &evidence) != nil || !nexusValidSources(evidence) || ctx.Err() != nil {
++			nexusFail(w, 503, "sources_unavailable")
++			return
++		}
++		// Accept only the private helpers' schema. Reject unknown, repeated
++		// or omitted fields before caching any response data.
++		canonical, err := json.Marshal(evidence)
++		if err != nil || !bytes.Equal(canonical, bytes.TrimSpace(raw)) {
++			nexusFail(w, 503, "sources_unavailable")
++			return
++		}
++		cache.epoch, cache.credentials, cache.at, cache.snapshot = epoch, cfg, observed, evidence
++	}
++
++	latest, err := a.credentials()
++	a.mu.RLock()
++	frame, at, currentEpoch := a.frame, a.at, a.epoch
++	a.mu.RUnlock()
++	if err != nil || cfg != latest || currentEpoch != epoch || r.Context().Err() != nil {
++		nexusFail(w, 503, "sources_unavailable")
++		return
++	}
++	// Sampling is driven only by the existing counters endpoint. A source
++	// request does not extend that lease or poll the PPPoE processes.
++	raw := nexusSourcesForFrame(evidence, frame, !at.IsZero(), a.now().Sub(a.start))
++	nexusJSON(w, 200, raw)
++}
++
++func nexusSourcesForFrame(evidence nexusSources, frame nexusFrame, sampled bool, elapsed time.Duration) nexusSources {
++	_, fresh := nexusFrameWithAge(frame, elapsed)
++	current := nexusEmptySources()
++	for i, v := range evidence.Instances {
++		target := &current.Instances[i]
++		target.Target = v.Target
++		if !sampled || !fresh || frame.Instances[i].Status != "ok" {
++			continue
++		}
++		source := frame.Instances[i]
++		if source.Instance != v.Instance {
++			continue
++		}
++		target.LocalKnown = v.LocalKnown
++		if len(v.Local) == 0 && len(v.Radius) == 0 {
++			continue
++		}
++		rows := make(map[string]nexusCounter, len(source.Sessions))
++		duplicates := make(map[string]bool)
++		for _, row := range source.Sessions {
++			if _, exists := rows[row.SID]; exists {
++				duplicates[row.SID] = true
++			}
++			rows[row.SID] = row
++		}
++		for _, item := range v.Local {
++			if row, found := rows[item.SID]; found && !duplicates[item.SID] && item.Username == row.Username {
++				target.Local = append(target.Local, item)
++			}
++		}
++		for _, item := range v.Radius {
++			if row, found := rows[item.SID]; found && !duplicates[item.SID] && item.Username == row.Username {
++				address, err := netip.ParseAddr(row.IP)
++				if err == nil && address.Unmap().String() == item.IP {
++					target.Radius = append(target.Radius, item)
++				}
++			}
++		}
++	}
++	return current
++}
