@@ -1,0 +1,144 @@
+diff --git a/config_web.go b/config_web.go
+--- a/config_web.go
++++ b/config_web.go
+@@ -74,14 +74,14 @@
+ 				responseJSON(w, 502, map[string]string{"error": "Configuration service response unavailable; reload to check status"})
+ 				return
+ 			}
+-			if expected == "GET" && res.StatusCode == 200 {
+-				var view map[string]any
+-				if json.Unmarshal(b, &view) != nil {
++			if expected == http.MethodGet && res.StatusCode == http.StatusOK ||
++				isSoftwareUpdatePath(path) && res.StatusCode == http.StatusAccepted {
++				view, err := configurationViewForBrowser(b, path, expected, csrf, dashboardRelease)
++				if err != nil {
+ 					responseJSON(w, 502, map[string]string{"error": "Invalid configuration response"})
+ 					return
+ 				}
+-				view["csrf"] = csrf
+-				responseJSON(w, 200, view)
++				responseJSON(w, res.StatusCode, view)
+ 				return
+ 			}
+ 			w.Header().Set("Content-Type", "application/json")
+diff --git a/running_release.go b/running_release.go
+new file mode 100644
+--- /dev/null
++++ b/running_release.go
+@@ -0,0 +1,40 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"regexp"
++	"strings"
++)
++
++// The release builder sets this to the tag used in the signed manifest with
++// -ldflags "-X main.dashboardRelease=<tag>". The serving process keeps its
++// own version until restart, even if the executable on disk has been replaced.
++var dashboardRelease string
++
++var dashboardReleasePattern = regexp.MustCompile(`^v[0-9]{1,8}(\.[0-9]{1,8}){2,3}$`)
++
++func isSoftwareUpdatePath(path string) bool {
++	return path == "/api/updates" || strings.HasPrefix(path, "/api/updates/")
++}
++
++func configurationViewForBrowser(body []byte, path, method, csrf, release string) (map[string]any, error) {
++	var view map[string]any
++	if err := json.Unmarshal(body, &view); err != nil {
++		return nil, err
++	}
++	if view == nil {
++		return nil, errors.New("configuration response is not an object")
++	}
++	if method == http.MethodGet {
++		view["csrf"] = csrf
++	}
++	if isSoftwareUpdatePath(path) {
++		if !dashboardReleasePattern.MatchString(release) {
++			release = "Unknown release"
++		}
++		view["installed"] = release
++	}
++	return view, nil
++}
+diff --git a/running_release_test.go b/running_release_test.go
+new file mode 100644
+--- /dev/null
++++ b/running_release_test.go
+@@ -0,0 +1,71 @@
++package main
++
++import (
++	"net/http"
++	"reflect"
++	"testing"
++)
++
++func TestRunningDashboardReleaseOverridesUpdateHistory(t *testing.T) {
++	body := []byte(`{
++		"installed":"v2026.12.18.2",
++		"history":[{"action":"apply","release":"v2026.12.18.2"}],
++		"job":{"phase":"complete"},
++		"review":{"release":"v2026.12.23.6","changed":true}
++	}`)
++
++	for _, tc := range []struct {
++		path   string
++		method string
++		csrf   string
++	}{
++		{"/api/updates", http.MethodGet, "test-csrf"},
++		{"/api/updates/check", http.MethodPost, ""},
++		{"/api/updates/apply", http.MethodPost, ""},
++		{"/api/updates/rollback", http.MethodPost, ""},
++	} {
++		t.Run(tc.path, func(t *testing.T) {
++			view, err := configurationViewForBrowser(body, tc.path, tc.method, "test-csrf", "v2026.12.23.5")
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got := view["installed"]; got != "v2026.12.23.5" {
++				t.Errorf("installed = %v", got)
++			}
++			if got, _ := view["csrf"].(string); got != tc.csrf {
++				t.Errorf("csrf = %q, want %q", got, tc.csrf)
++			}
++			if !reflect.DeepEqual(view["history"], []any{map[string]any{"action": "apply", "release": "v2026.12.18.2"}}) ||
++				!reflect.DeepEqual(view["review"], map[string]any{"release": "v2026.12.23.6", "changed": true}) ||
++				!reflect.DeepEqual(view["job"], map[string]any{"phase": "complete"}) {
++				t.Errorf("updater state changed: %#v", view)
++			}
++		})
++	}
++}
++
++func TestRunningDashboardReleaseRequiresVersionStamp(t *testing.T) {
++	body := []byte(`{"installed":"v2026.12.18.2","review":{"release":"v2026.12.23.6","changed":false}}`)
++	for _, stamp := range []string{"", "latest", "v2026.12.23.5\n", "v2026.12.23.5-pre", "v2026.12", "v2026.12.23.5.1"} {
++		view, err := configurationViewForBrowser(body, "/api/updates", http.MethodGet, "", stamp)
++		if err != nil || view["installed"] != "Unknown release" {
++			t.Errorf("stamp %q: view = %#v, error = %v", stamp, view, err)
++		}
++	}
++	view, err := configurationViewForBrowser([]byte(`{}`), "/api/updates", http.MethodGet, "", "v2026.12.23")
++	if err != nil || view["installed"] != "v2026.12.23" {
++		t.Errorf("three-component release: view = %#v, error = %v", view, err)
++	}
++}
++
++func TestRunningDashboardReleaseLeavesOtherConfigViewsAlone(t *testing.T) {
++	view, err := configurationViewForBrowser([]byte(`{"installed":"existing value"}`), "/api/config", http.MethodGet, "csrf-value", "v2026.12.23.5")
++	if err != nil || view["installed"] != "existing value" || view["csrf"] != "csrf-value" {
++		t.Errorf("view = %#v, error = %v", view, err)
++	}
++	for _, body := range []string{"null", "[]", "invalid"} {
++		if _, err := configurationViewForBrowser([]byte(body), "/api/updates", http.MethodGet, "", "v2026.12.23.5"); err == nil {
++			t.Errorf("invalid response %q accepted", body)
++		}
++	}
++}
